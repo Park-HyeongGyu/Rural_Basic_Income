@@ -282,10 +282,23 @@
     return state.options.regions.filter((region) => region.region_sido === sido);
   }
 
+  function regionSelectLabel(region) {
+    return window.RBII18n?.regionLabel(region)
+      || region.region_sigungu
+      || region.region_sido
+      || "";
+  }
+
   function populateRegionPicker(sidoSelect, sigunguSelect, preferredSido, preferredSigungu) {
     const sidos = [...new Set(state.options.regions.map((region) => region.region_sido))]
       .sort();
-    fillSelect(sidoSelect, sidos, (sido) => sido, (sido) => sido, preferredSido || "전북");
+    fillSelect(
+      sidoSelect,
+      sidos,
+      (sido) => sido,
+      (sido) => regionSelectLabel({ region_sido: sido }),
+      preferredSido || "전북",
+    );
     populateSigunguPicker(sidoSelect, sigunguSelect, preferredSigungu);
   }
 
@@ -295,8 +308,23 @@
       sigunguSelect,
       regions,
       (region) => region.region_sigungu,
-      (region) => region.region_sigungu,
+      (region) => regionSelectLabel(region),
       preferredSigungu,
+    );
+  }
+
+  function refreshRegionPickerLabels() {
+    populateRegionPicker(
+      els.treatmentSido,
+      els.treatmentSigungu,
+      els.treatmentSido.value,
+      els.treatmentSigungu.value,
+    );
+    populateRegionPicker(
+      els.controlSido,
+      els.controlSigungu,
+      els.controlSido.value,
+      els.controlSigungu.value,
     );
   }
 
@@ -1245,6 +1273,9 @@
   }
 
   function hashForView(viewTarget) {
+    if (viewTarget === "info-view") {
+      return "#info";
+    }
     if (viewTarget === "analysis-view") {
       return "#analysis";
     }
@@ -1285,6 +1316,7 @@
     state.mapSelector = window.RBIRegionMap.create({
       root: panel,
       mapUrl: panel.dataset.mapSrc,
+      treatmentUrl: panel.dataset.treatmentSrc,
       regions: state.options.regions,
       labels: true,
       selections: {
@@ -1348,6 +1380,7 @@
     els.save.addEventListener("click", () => saveCurrentAnalysis());
     els.updateSave.addEventListener("click", () => saveCurrentAnalysis({ update: true }));
     els.savedRefresh.addEventListener("click", () => loadSavedAnalyses({ force: true }));
+    window.addEventListener("rbi:languagechange", refreshRegionPickerLabels);
   }
 
   async function init() {
@@ -1367,6 +1400,8 @@
       initMapSelector();
       if (window.location.hash === "#analysis") {
         activateView("analysis-view");
+      } else if (window.location.hash === "#info") {
+        activateView("info-view");
       } else if (window.location.hash === "#saved-indicator") {
         activateView("saved-indicator-view");
       } else if (window.location.hash === "#saved-analysis") {

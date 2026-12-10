@@ -63,3 +63,7 @@ Thumbs.db
 .vscode/
 *.swp
 *.swo
+docs/2026-0629_clean_sigungu_csv.pdf
+docs/2026-0716_있는데이터전부.pdf
+.gitignore
+docs/2026-0810_미팅자료.pdf
