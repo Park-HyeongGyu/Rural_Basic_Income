@@ -216,19 +216,19 @@ KOSIS_API_KEY=your-api-key
 KEPCO_API_KEY=your-api-key
 DATA_GO_KR_API_KEY=your-api-key
 EXPORT_CSV_DIR=/export/csv
-RBI_LATEST_START_PERIOD=202501
+RBI_LATEST_START_PERIOD=202401
 ```
 
 Download raw data for a period range and then run clean SQL:
 
 ```bash
 .venv/bin/rbi update \
-  --start-period 202501 \
+  --start-period 202401 \
   --end-period 202606
 ```
 
 Scan every source x month from `RBI_LATEST_START_PERIOD` to the current month.
-If the environment variable is not set, the built-in fallback is `202501`.
+If the environment variable is not set, the built-in fallback is `202401`.
 Periods with `metadata.download_status.status = 1` are skipped; missing
 metadata and previous `status = 2` rows are requested again:
 
@@ -715,9 +715,11 @@ failed source-periods while leaving successful source-periods untouched. Add
 and atomically replaced too.
 
 On the server, the default `--latest` scan start is controlled by
-`RBI_LATEST_START_PERIOD` in the web container environment. Change that value
-in `.env` or `deploy/quadlet/rbi-web.container`, then reload/restart the user
-service before the next update.
+`RBI_LATEST_START_PERIOD` in the web container environment, with a default of
+`202401`. For existing deployments, update any explicit `202501` value to
+`202401` in `.env` or `deploy/quadlet/rbi-web.container`, then reload/restart
+the user service before the next update. Explicit environment values override
+the application default.
 
 Run an update and refresh the shared CSV files if exported raw/clean data
 changed or the CSV output directory has no files:

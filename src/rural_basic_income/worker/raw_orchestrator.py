@@ -49,7 +49,7 @@ DEFAULT_RAW_SOURCES = (
     "local_currency",
     "migration_od",
 )
-DEFAULT_LATEST_START_PERIOD = "202501"
+DEFAULT_LATEST_START_PERIOD = "202401"
 
 SOURCE_DOWNLOADERS: dict[str, DownloadFunction] = {
     "household": household.download_household,

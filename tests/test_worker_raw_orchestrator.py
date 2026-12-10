@@ -15,9 +15,9 @@ from rural_basic_income.worker.download import (
 
 
 def test_default_latest_start_period_uses_settings_value() -> None:
-    settings = Settings(rbi_latest_start_period="202401")
+    settings = Settings(rbi_latest_start_period="202301")
 
-    assert raw_orchestrator.default_latest_start_period(settings) == "202401"
+    assert raw_orchestrator.default_latest_start_period(settings) == "202301"
 
 
 def make_download(
