@@ -2,15 +2,17 @@
 
 농어촌기본소득 연구용 자체 호스팅 웹 프로젝트입니다.
 
-현재 `v0.3.1` 브랜치는 v0.3.0의 scheduled update, export, 비동기 TWFE 분석, 지도 기반 선택 UI 위에 신규 데이터 파이프라인을 추가하는 버전입니다. 추가 대상은 행정안전부 지역별 인구이동 OD API와 사용자가 직접 내려받는 생활인구 CSV입니다.
+이 문서는 `v0.4.0` 코드 기준입니다. 공공 API와 수동 CSV에서 수집한 자료를 PostgreSQL에 저장하고, SQL 정제 후 웹에서 지역 지표 조회와 traditional TWFE DiD·Event Study 분석을 제공합니다.
+
+v0.4.0은 v0.3.1의 인구이동 OD·생활인구 파이프라인에 웹용 인구이동 집계, 시행지역 지도 표시, Markdown 정보 게시판, 한·영 UI 전환을 추가합니다.
 
 ## Branch Workflow
 
 - `main`: 안정 릴리즈 기준점
-- `v0.3.1`: v0.3.1 기능 통합 브랜치
-- `feat/v0.3.1-*`: `v0.3.1`에서 분기하는 개별 기능 브랜치
+- `v0.4.0`: v0.4.0 기능 통합 브랜치
+- `feat/<version>-*`: 해당 버전 통합 브랜치에서 분기하는 개별 기능 브랜치
 
-기능 구현은 `v0.3.1`에서 기능 브랜치를 만들고, 검증 후 다시 `v0.3.1`으로 머지합니다.
+기능 브랜치의 변경을 버전 통합 브랜치에 모으고, 검증 후 `main`에 통합합니다.
 
 ## Scope
 
@@ -73,7 +75,17 @@ v0.3.1에서 구현한 방향:
 - 신규 raw/clean table export 포함
 - OD table의 기존 dashboard/analysis accidental exposure 방지
 
-v0.3.1에서 현재 제외하는 기능:
+v0.4.0에서 추가한 기능:
+
+- 지표·분석 지도에서 1차·2차 시행지역 표시와 범례, 시작월·첫 지급일 등 지역별 메타데이터 표시
+- 상세 OD clean table에서 지역별 월 시계열을 만드는 `migration_web` clean dataset
+- `clean.clean_inflow_web`, `clean.clean_outflow_web`의 총 이동·30만 이상 지역·인구감소지역·기타 지역별 집계
+- 웹용 인구이동 집계를 일반 지표 및 분석 outcome option에 제공
+- 웹용 집계 table의 CSV export 제외와 해당 dataset만 변경된 경우 불필요한 자동 export 방지
+- Markdown 정보 글 작성·목록·상세 조회와 PostgreSQL `board.info` 저장
+- 한·영 UI 전환 및 브라우저별 언어 선택 유지
+
+현재 제외하는 기능:
 
 - updater container
 - data update Celery task
@@ -81,10 +93,11 @@ v0.3.1에서 현재 제외하는 기능:
 - 로그인 및 관리자 페이지
 - React 또는 Vue 기반 SPA
 - 별도 migration framework
-- OD 전용 frontend
+- 상세 OD 행렬 전용 frontend
 - OD flow map
 - 생활인구 전용 dashboard redesign
-- OD table을 TWFE/Event Study outcome option에 추가
+- `from_*` 또는 `to_*` 차원이 있는 상세 OD table을 일반 시계열·분석 option에 추가
+- traditional TWFE DiD·Event Study 이외의 신규 추정기
 
 ## Repository Layout
 
@@ -93,15 +106,19 @@ v0.3.1에서 현재 제외하는 기능:
 ├── Containerfile
 ├── README.md
 ├── deploy/
-│   └── quadlet/
+│   ├── quadlet/
+│   └── systemd/
 ├── docs/
+├── scripts/
 ├── sql/
 │   └── clean/
 ├── src/
 │   └── rural_basic_income/
 │       ├── analysis/
+│       ├── board/
 │       ├── db/
-│       ├── worker/
+│       ├── indicators/
+│       ├── worker/          # sources, importers, resources
 │       └── web/
 └── tests/
 ```
@@ -110,10 +127,29 @@ v0.3.1에서 현재 제외하는 기능:
 `src/rural_basic_income/worker/`가 데이터 다운로드, raw 적재, clean SQL 실행을 담당합니다.
 `src/rural_basic_income/analysis/`는 분석 specification, panel loader, regression core, Celery task, cache를 담당합니다.
 `src/rural_basic_income/indicators/`는 저장된 지표 같은 지표 관련 server-side 기능을 담당합니다.
+`src/rural_basic_income/board/`는 정보 게시판 저장과 Markdown 렌더링을 담당합니다.
+`scripts/`는 인구이동 OD 정제 SQL 생성 등 개발용 도구를 포함합니다.
+
+데이터 흐름은 다음과 같습니다.
+
+```text
+공공 API / 생활인구 CSV
+  → worker / rbi CLI
+  → PostgreSQL raw_json · raw · metadata
+  → sql/clean/*.sql
+  → PostgreSQL clean
+      ├── FastAPI → 지표 시계열 · 지도
+      ├── Celery 분석 worker → Redis 결과 cache → 분석 화면
+      └── rbi export → CSV
+```
+
+PostgreSQL은 연구 데이터와 저장된 지표·분석·정보 글의 기준 저장소입니다.
+Redis는 Celery broker, result backend, 분석 cache에 사용합니다. 데이터 갱신은
+Celery가 아니라 `rbi` CLI와 host user systemd timer가 담당합니다.
 
 ## Local Development
 
-The application image uses Python 3.13. Use Python 3.11, 3.12, or 3.13 for local development. Python 3.14 can currently fail to install PyFixest's table-rendering dependency chain on some systems.
+The application image uses Python 3.13. The supported local Python versions are 3.11, 3.12, and 3.13 (`>=3.11,<3.14` in `pyproject.toml`).
 
 Install the project with development dependencies:
 
@@ -206,8 +242,8 @@ Override the scan window when needed:
 .venv/bin/rbi update --latest --start-period 202601 --end-period 202606
 ```
 
-Refresh only missing source-periods and export professor-facing CSV files only
-when raw or clean data changed:
+Refresh only missing source-periods and export professor-facing CSV files when
+exported raw/clean data changed or the CSV output directory has no files:
 
 ```bash
 .venv/bin/rbi update --latest --export
@@ -266,12 +302,17 @@ rebuilding data:
 ```
 
 Export writes only the latest flat CSV files to `EXPORT_CSV_DIR`, which defaults
-to `/export/csv` inside the container. It exports `raw.*` and `clean.*` only;
-`raw_json` and `metadata` are intentionally not exported. File names are flat,
+to `/export/csv` inside the container. It exports tables in `raw` and `clean`,
+excluding the web-only `clean.clean_inflow_web` and `clean.clean_outflow_web`.
+`raw_json`, `metadata`, `saved`, and `board` are not exported. File names are flat,
 for example `raw_population.csv` and `clean_population.csv`. The Stata DTA
 export module is still present in the codebase for a future restore, but the
 public CLI does not call it by default because large OD tables can exceed server
 memory.
+
+`migration_web`만 변경되고 기존 CSV 파일이 있으면 `rbi update --export`는
+export를 다시 실행하지 않습니다. `rbi export`는 명시적으로 실행할 때마다
+export 대상 table의 CSV를 생성합니다.
 
 Inspect source download status:
 
@@ -316,7 +357,66 @@ clean.clean_outflow_age
 clean.clean_outflow_sex_age
 ```
 
-OD table은 `from_*` 또는 `to_*` 차원이 있어 기존 지역 시계열 dashboard와 analysis option에서는 숨깁니다. 후속 버전에서 OD 전용 API/UI를 붙일 예정입니다.
+상세 OD table은 `from_*` 또는 `to_*` 차원이 있어 일반 지역 시계열 dashboard와 analysis option에서는 숨깁니다. v0.4.0에서는 아래의 `migration_web` 집계 table을 통해 지역별 이동 지표를 제공합니다.
+
+OD clean은 한 달의 8개 table을 같은 transaction에서 처리하고, 여러 달은
+월별로 commit합니다. 기본 실행은 8개 table 중 해당 월이 없는 table이 있는
+월을 대상으로 하며, 이미 모든 table에 존재하는 월의 재생성에는 명시적
+`--rebuild`가 필요합니다.
+
+`sql/clean/clean_migration_od.sql`의 연령별 집계식은
+`src/rural_basic_income/worker/sources/migration_od_schema.py`의 schema contract와
+`scripts/generate_migration_od_clean_sql.py`에서 생성합니다. 생성된 연령별
+집계식을 직접 수정하지 않고, contract 또는 generator를 수정한 뒤 재생성합니다.
+
+```bash
+.venv/bin/python scripts/generate_migration_od_clean_sql.py
+.venv/bin/python scripts/generate_migration_od_clean_sql.py --check
+```
+
+### Migration Web Aggregates
+
+`migration_web`은 상세 OD의 출발지·도착지 차원을 집계하여
+`date × region_sido × region_sigungu` 단위의 두 table을 만듭니다.
+
+| Table | Variables |
+| --- | --- |
+| `clean.clean_inflow_web` | `aggregate_inflow`, `over_300k_inflow`, `population_decline_inflow`, `other_inflow` |
+| `clean.clean_outflow_web` | `aggregate_outflow`, `over_300k_outflow`, `population_decline_outflow`, `other_outflow` |
+
+전입은 출발지역을, 전출은 도착지역을 다음 순서로 분류합니다.
+
+1. `population_baseline_202509.csv`의 2025년 9월 인구가 **30만 이상**인 지역
+2. 위 분류에 속하지 않으면서 `population_decline_regions.csv`에 포함된 인구감소지역
+3. 나머지 기타 지역
+
+세 분류는 서로 겹치지 않으며 합계는 `aggregate_inflow` 또는
+`aggregate_outflow`입니다. 기준 파일은
+`src/rural_basic_income/worker/resources/`에 포함되어 있고, 매월 인구에 따라
+분류를 다시 바꾸지 않습니다. 원본 상세 OD와 마찬가지로 동일 canonical
+시군구 내부 이동은 제외됩니다.
+
+`migration_web`은 기본 clean dataset에 포함되어 `migration_od` 다음에
+실행됩니다. 이미 상세 OD clean이 있는 DB에서는 다운로드 없이 집계할 수 있습니다.
+
+```bash
+.venv/bin/rbi clean --datasets migration_web
+```
+
+상세 OD를 재생성한 뒤 기존 웹용 집계도 갱신하려면 두 dataset을 순서대로
+명시합니다. `migration_od`만 rebuild해도 기존 `migration_web` 월이 자동으로
+rebuild되지는 않습니다.
+
+```bash
+.venv/bin/rbi clean \
+  --datasets migration_od,migration_web \
+  --start-period 202601 \
+  --end-period 202601 \
+  --rebuild
+```
+
+두 웹용 table은 일반 지표 및 TWFE/Event Study outcome option에 제공하지만,
+공유용 CSV export에서는 제외합니다.
 
 ### Living Population Manual Import
 
@@ -399,11 +499,18 @@ DELETE /api/analysis/saved/{saved_id}
 
 ## Web Interface
 
-The single Jinja2 page keeps the existing indicator dashboard and adds tabs for analysis, saved indicators, and saved analyses.
+The single Jinja2 page has five tabs: info, indicators, analysis, saved indicators,
+and saved analyses. The top-bar language toggle switches the UI between Korean
+and English; the choice is stored in browser `localStorage`.
 
+- The info tab supports writing Markdown posts, listing them newest first, and reading individual posts.
 - The indicator dashboard can select multiple regions from dropdowns or the map and draw them on one Plotly line chart.
 - Tables with `age` or `sex` dimensions expose those filters as checkboxes. In the dashboard, each selected filter value or combination becomes a separate line.
+- Both indicator and analysis maps display phase 1 and phase 2 implementation regions, with a legend and region metadata from `web/static/maps/treatment_regions.json`. The overlay provides context; treatment/control selection and treatment months remain user inputs.
+- The web migration aggregate tables can be used like other compatible regional time-series tables. Detailed OD tables remain hidden.
 - The analysis tab supports multiple treatment regions, multiple control regions, treatment-specific start months, a separate normalization base month, TWFE results, and Event Study results.
+- Indicator charts offer base-month normalization to 100. Regression analysis normalizes each region to its own base-month value of 1, includes region and calendar-month fixed effects, and clusters standard errors by region. The Event Study reference period is fixed at `-1`.
+- Analysis aggregates selected filter values into one row per region-month; indicator charts keep selected filter combinations as separate series.
 - Saved indicators and saved analyses can be created, loaded, updated, and deleted from the web UI.
 
 Saved view state is stored in PostgreSQL:
@@ -415,31 +522,75 @@ saved.saved_analysis
 
 `request_payload` stores the selected table, variables, regions, filters, and periods. `result_payload` stores the result snapshot that was shown when the item was saved.
 
-## Container Image
+### Info Board
 
-Build the v0.3.1 image locally:
+Info posts are stored in PostgreSQL `board.info`, with the title, original
+Markdown, sanitized rendered HTML, and creation timestamp. Markdown is rendered
+with `markdown` and sanitized with `bleach` before storage. The current API
+supports creation, listing, and detail retrieval:
+
+```text
+GET  /api/info
+POST /api/info
+GET  /api/info/{info_id}
+```
+
+Create requests contain `title` and `body_markdown`. The board currently has no
+post editing/deletion API or login/admin UI.
+
+## Tests
+
+Run the automated test suite from the repository root:
 
 ```bash
-podman build -t localhost/rural-basic-income:0.3.1 -f Containerfile .
+.venv/bin/python -m pytest
+```
+
+Tests cover source adapters, raw/clean orchestration, CLI/export behavior,
+manual living-population imports, analysis panels/regressions/cache/tasks,
+saved views, and the info board/API. The generated OD SQL can also be checked
+without modifying it:
+
+```bash
+.venv/bin/python scripts/generate_migration_od_clean_sql.py --check
+```
+
+The KEPCO and local-currency live raw-export tests are skipped by default.
+They require API keys and explicit `RUN_ELECTRICITY_RAW_EXPORT_TEST=1` or
+`RUN_LOCAL_CURRENCY_RAW_EXPORT_TEST=1`, respectively, and write their CSV output
+under ignored `data/temp/`.
+
+## Container Image
+
+Build the v0.4.0 image locally:
+
+```bash
+podman build -t localhost/rural-basic-income:0.4.0 -f Containerfile .
 ```
 
 Move the image to another machine with a tar archive:
 
 ```bash
-podman save localhost/rural-basic-income:0.3.1 -o rural-basic-income-0.3.1.tar
-rsync -av rural-basic-income-0.3.1.tar user@server:/tmp/
-ssh user@server 'podman load -i /tmp/rural-basic-income-0.3.1.tar'
+podman save localhost/rural-basic-income:0.4.0 -o rural-basic-income-0.4.0.tar
+rsync -av rural-basic-income-0.4.0.tar user@server:/tmp/
+ssh user@server 'podman load -i /tmp/rural-basic-income-0.4.0.tar'
 ```
 
 Or stream it over SSH without leaving a tar file locally:
 
 ```bash
-podman save localhost/rural-basic-income:0.3.1 | ssh user@server 'podman load'
+podman save localhost/rural-basic-income:0.4.0 | ssh user@server 'podman load'
 ```
 
 ## Quadlet Deployment
 
-The deployment assumes the PostgreSQL volume already exists on the server. Install the pod, database, web, Redis, and analysis worker Quadlet files:
+The deployment assumes the PostgreSQL volume already exists on the server.
+Before installing the Quadlet files, set `Image=localhost/rural-basic-income:0.4.0`
+in both `rbi-web.container` and `rbi-analysis.container`; the checked-in examples
+still specify `0.3.1`. Both services must use the same application image. Also
+adjust `EnvironmentFile` and host bind-mount paths for the deployment machine.
+
+Install the pod, database, web, Redis, and analysis worker Quadlet files:
 
 ```bash
 mkdir -p ~/.config/containers/systemd
@@ -492,12 +643,22 @@ On the server, the default `--latest` scan start is controlled by
 in `.env` or `deploy/quadlet/rbi-web.container`, then reload/restart the user
 service before the next update.
 
-Run an update and refresh the shared CSV files only if raw or clean data
-changed:
+Run an update and refresh the shared CSV files if exported raw/clean data
+changed or the CSV output directory has no files:
 
 ```bash
 podman exec rbi-web rbi update --latest --export
 ```
+
+The default clean list includes `migration_web` after `migration_od`, so this
+also creates missing web migration aggregates. Changes only to `migration_web`
+do not trigger an export when CSV files already exist.
+
+Worker commands `update`, `clean`, `import`, and `export` can send optional
+Telegram success/failure notifications. Configure `TELEGRAM_BOT_TOKEN` and
+`TELEGRAM_CHAT_ID` in the ignored `.env`, then enable
+`ENABLE_SUCCESS_TELEGRAM` and/or `ENABLE_FAILURE_TELEGRAM`. Both flags default
+to `false`.
 
 Install a host user systemd timer template for scheduled updates:
 
