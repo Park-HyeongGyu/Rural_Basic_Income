@@ -14,6 +14,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS clean_household_key
 
 -- Existing clean dates are immutable in normal runs. If cleaning rules change,
 -- rebuild the affected clean tables explicitly before rerunning this SQL.
+CREATE TEMP TABLE clean_household_integrated_region_guard (
+    date integer NOT NULL,
+    raw_region text NOT NULL,
+    raw_region_sigungu text NOT NULL,
+    CONSTRAINT no_unmapped_household_integrated_region CHECK (false)
+) ON COMMIT DROP;
+
 CREATE TEMP TABLE clean_household_base ON COMMIT DROP AS
 WITH
 dropped_region_codes(region_code) AS (
@@ -44,6 +51,15 @@ sido_by_prefix(region_prefix, region_sido) AS (
         ('45', '전북'), ('46', '전남'), ('47', '경북'), ('48', '경남'),
         ('50', '제주'), ('51', '강원'), ('52', '전북')
 ),
+-- The merged province still uses the pre-merger research region keys.
+-- An absent or ambiguous legacy district name must not be guessed.
+integrated_region_by_name AS (
+    SELECT region_sigungu, MIN(region_sido) AS region_sido
+    FROM region_merge_key
+    WHERE region_sido IN ('광주', '전남')
+    GROUP BY region_sigungu
+    HAVING COUNT(*) = 1
+),
 missing_dates AS (
     SELECT DISTINCT raw_hh."시점"::integer AS date
     FROM raw.household AS raw_hh
@@ -71,26 +87,43 @@ prepared AS (
 standardized AS (
     SELECT
         p.date,
-        s.region_sido,
-        CASE p.raw_region_sigungu
-            WHEN '세종특별자치시' THEN '세종시'
-            WHEN '창원시(통합)' THEN '창원시'
+        p.region_code,
+        p.raw_region_sigungu,
+        coalesce(legacy.region_sido, s.region_sido) AS region_sido,
+        CASE
+            WHEN s.region_sido = '인천' AND p.raw_region_sigungu = '영종구' THEN '중구'
+            WHEN s.region_sido = '인천' AND p.raw_region_sigungu = '제물포구' THEN '동구'
+            WHEN s.region_sido = '인천' AND p.raw_region_sigungu IN ('서해구', '검단구') THEN '서구'
+            WHEN p.raw_region_sigungu = '세종특별자치시' THEN '세종시'
+            WHEN p.raw_region_sigungu = '창원시(통합)' THEN '창원시'
             ELSE p.raw_region_sigungu
         END AS region_sigungu,
         p.household
     FROM prepared AS p
-    JOIN sido_by_prefix AS s
+    LEFT JOIN sido_by_prefix AS s
       ON substring(p.region_code from 1 for 2) = s.region_prefix
+    LEFT JOIN integrated_region_by_name AS legacy
+      ON substring(p.region_code from 1 for 2) = '12'
+     AND p.raw_region_sigungu = legacy.region_sigungu
+),
+integrated_region_guard AS (
+    INSERT INTO clean_household_integrated_region_guard (date, raw_region, raw_region_sigungu)
+    SELECT DISTINCT date, region_code, raw_region_sigungu
+    FROM standardized
+    WHERE substring(region_code from 1 for 2) = '12'
+      AND region_sido IS NULL
+    RETURNING date
 )
 SELECT
     st.date,
     rk.region_sido,
     rk.region_sigungu,
-    st.household
+    SUM(st.household)::bigint AS household
 FROM standardized AS st
 JOIN region_merge_key AS rk
   ON st.region_sido = rk.region_sido
- AND st.region_sigungu = rk.region_sigungu;
+ AND st.region_sigungu = rk.region_sigungu
+GROUP BY st.date, rk.region_sido, rk.region_sigungu;
 
 INSERT INTO clean.clean_household (
     date,

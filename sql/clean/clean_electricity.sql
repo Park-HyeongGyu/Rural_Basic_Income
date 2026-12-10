@@ -24,6 +24,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS clean_electricity_key
 
 -- Existing clean dates are immutable in normal runs. If cleaning rules change,
 -- rebuild the affected clean tables explicitly before rerunning this SQL.
+CREATE TEMP TABLE clean_electricity_integrated_region_guard (
+    date integer NOT NULL,
+    raw_region text NOT NULL,
+    raw_region_sigungu text NOT NULL,
+    CONSTRAINT no_unmapped_electricity_integrated_region CHECK (false)
+) ON COMMIT DROP;
+
 CREATE TEMP TABLE clean_electricity_base ON COMMIT DROP AS
 WITH
 sido_by_name(metro, region_sido) AS (
@@ -47,6 +54,15 @@ sido_by_name(metro, region_sido) AS (
         ('경상북도', '경북'),
         ('경상남도', '경남'),
         ('제주특별자치도', '제주')
+),
+-- The merged province still uses the pre-merger research region keys.
+-- An absent or ambiguous legacy district name must not be guessed.
+integrated_region_by_name AS (
+    SELECT region_sigungu, MIN(region_sido) AS region_sido
+    FROM region_merge_key
+    WHERE region_sido IN ('광주', '전남')
+    GROUP BY region_sigungu
+    HAVING COUNT(*) = 1
 ),
 missing_dates AS (
     SELECT DISTINCT (btrim(raw_el.year) || lpad(btrim(raw_el.month), 2, '0'))::integer AS date
@@ -75,8 +91,15 @@ prepared AS (
 standardized AS (
     SELECT
         p.date,
-        s.region_sido,
-        p.raw_region_sigungu AS region_sigungu,
+        p.raw_metro,
+        p.raw_region_sigungu,
+        coalesce(legacy.region_sido, s.region_sido) AS region_sido,
+        CASE
+            WHEN s.region_sido = '인천' AND p.raw_region_sigungu = '영종구' THEN '중구'
+            WHEN s.region_sido = '인천' AND p.raw_region_sigungu = '제물포구' THEN '동구'
+            WHEN s.region_sido = '인천' AND p.raw_region_sigungu IN ('서해구', '검단구') THEN '서구'
+            ELSE coalesce(legacy.region_sigungu, p.raw_region_sigungu)
+        END AS region_sigungu,
         p.contract_type,
         p.customer_count,
         p.power_usage,
@@ -84,14 +107,25 @@ standardized AS (
         p.unit_cost,
         p.contract_power
     FROM prepared AS p
-    JOIN sido_by_name AS s
+    LEFT JOIN sido_by_name AS s
       ON p.raw_metro = s.metro
+    LEFT JOIN integrated_region_by_name AS legacy
+      ON p.raw_metro IN ('전남광주통합특별시', '전남광주특별시')
+     AND regexp_replace(p.raw_region_sigungu, '[[:space:]]+', '', 'g') = legacy.region_sigungu
     WHERE p.contract_type <> ''
       AND p.customer_count IS NOT NULL
       AND p.power_usage IS NOT NULL
       AND p.bill IS NOT NULL
       AND p.unit_cost IS NOT NULL
       AND p.contract_power IS NOT NULL
+),
+integrated_region_guard AS (
+    INSERT INTO clean_electricity_integrated_region_guard (date, raw_region, raw_region_sigungu)
+    SELECT DISTINCT date, raw_metro, raw_region_sigungu
+    FROM standardized
+    WHERE raw_metro IN ('전남광주통합특별시', '전남광주특별시')
+      AND region_sido IS NULL
+    RETURNING date
 )
 SELECT
     st.date,

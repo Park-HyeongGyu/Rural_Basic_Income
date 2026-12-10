@@ -374,6 +374,15 @@ sido_by_name(raw_sido, region_sido) AS (
         ('경상남도', '경남'),
         ('제주특별자치도', '제주')
 ),
+-- The merged province still uses the pre-merger research region keys.
+-- An absent or ambiguous legacy district name must not be guessed.
+integrated_region_by_name AS (
+    SELECT region_sigungu, MIN(region_sido) AS region_sido
+    FROM region_merge_key
+    WHERE region_sido IN ('광주', '전남')
+    GROUP BY region_sigungu
+    HAVING COUNT(*) = 1
+),
 prepared AS (
     SELECT
         raw_mo."statsYm"::integer AS date,
@@ -394,9 +403,10 @@ prepared AS (
 standardized_names AS (
     SELECT
         p.*,
-        ds.region_sido AS destination_sido,
-        os.region_sido AS origin_sido,
+        coalesce(dg.region_sido, ds.region_sido) AS destination_sido,
+        coalesce(og.region_sido, os.region_sido) AS origin_sido,
         CASE
+            WHEN dg.region_sido IS NOT NULL THEN dg.region_sigungu
             WHEN ds.region_sido = '세종'
                 THEN '세종시'
             WHEN ds.region_sido = '인천'
@@ -418,6 +428,7 @@ standardized_names AS (
             ELSE p.destination_sigungu_raw
         END AS destination_sigungu,
         CASE
+            WHEN og.region_sido IS NOT NULL THEN og.region_sigungu
             WHEN os.region_sido = '세종'
                 THEN '세종시'
             WHEN os.region_sido = '인천'
@@ -443,6 +454,12 @@ standardized_names AS (
       ON p.destination_sido_raw = ds.raw_sido
     LEFT JOIN sido_by_name AS os
       ON p.origin_sido_raw = os.raw_sido
+    LEFT JOIN integrated_region_by_name AS dg
+      ON p.destination_sido_raw IN ('전남광주통합특별시', '전남광주특별시')
+     AND regexp_replace(p.destination_sigungu_raw, '[[:space:]]+', '', 'g') = dg.region_sigungu
+    LEFT JOIN integrated_region_by_name AS og
+      ON p.origin_sido_raw IN ('전남광주통합특별시', '전남광주특별시')
+     AND regexp_replace(p.origin_sigungu_raw, '[[:space:]]+', '', 'g') = og.region_sigungu
 )
 SELECT *
 FROM standardized_names;
