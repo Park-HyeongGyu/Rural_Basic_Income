@@ -615,6 +615,38 @@ def test_refresh_source_period_records_unavailable_migration_od_streaming(
     assert "INVALID_REQUEST_PARAMETER" in metadata_calls[0]["error_message"]
 
 
+@pytest.mark.parametrize("existing_rows", [None, 7])
+def test_incomplete_od_is_not_suppressed_as_unpublished(
+    monkeypatch: pytest.MonkeyPatch, existing_rows,
+) -> None:
+    monkeypatch.setattr(
+        raw_orchestrator, "source_period_success_row_count",
+        lambda *args, **kwargs: existing_rows,
+    )
+    metadata_calls = []
+    monkeypatch.setattr(
+        raw_writer, "mark_source_period_unavailable",
+        lambda **kwargs: metadata_calls.append(kwargs),
+    )
+
+    def incomplete(period, **kwargs):
+        try:
+            raise SourcePeriodUnavailable("temporary failure")
+        except SourcePeriodUnavailable as exc:
+            raise raw_orchestrator.migration_od.MigrationOdIncompleteError(
+                f"migration OD incomplete month: period={period}"
+            ) from exc
+
+    monkeypatch.setattr(
+        raw_orchestrator.migration_od, "write_migration_od_source_period", incomplete,
+    )
+    with pytest.raises(raw_orchestrator.migration_od.MigrationOdIncompleteError):
+        raw_orchestrator.refresh_source_period(
+            "migration_od", "202607", engine=object(), force=True,
+        )
+    assert metadata_calls == []
+
+
 def test_refresh_raw_range_can_fail_on_unavailable_when_requested(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

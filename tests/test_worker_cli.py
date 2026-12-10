@@ -836,6 +836,56 @@ def test_main_sends_failure_notification_for_unexpected_update_error(
     assert calls[0][1]["error"] is error
 
 
+def test_latest_incomplete_od_reaches_failure_alert_and_stops_clean(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alerts = []
+    clean_calls = []
+    monkeypatch.setattr(cli, "configure_logging", lambda level: None)
+    monkeypatch.setattr(
+        raw_orchestrator, "source_period_success_row_count", lambda *args, **kwargs: None,
+    )
+
+    def incomplete(period, **kwargs):
+        try:
+            raise raw_orchestrator.SourcePeriodUnavailable("temporary API failure")
+        except raw_orchestrator.SourcePeriodUnavailable as exc:
+            raise raw_orchestrator.migration_od.MigrationOdIncompleteError(
+                f"period={period} missing_destination_sidos=['전남광주통합특별시(1200000000)']"
+            ) from exc
+
+    monkeypatch.setattr(
+        raw_orchestrator.migration_od, "write_migration_od_source_period", incomplete,
+    )
+
+    def run(args):
+        cli.run_update_latest(
+            engine=object(), lock_update=False,
+            raw_latest_runner=lambda **kwargs: (
+                raw_orchestrator.refresh_source_period("migration_od", "202607", engine=object()),
+            ),
+            clean_runner=lambda *args, **kwargs: clean_calls.append(True),
+        )
+        return 0
+
+    monkeypatch.setattr(cli, "run_update_command", run)
+    monkeypatch.setattr(
+        cli.worker_notify, "notify_worker_command_success",
+        lambda **kwargs: alerts.append(("success", kwargs)),
+    )
+    monkeypatch.setattr(
+        cli.worker_notify, "notify_worker_command_failure",
+        lambda **kwargs: alerts.append(("failure", kwargs)),
+    )
+    with pytest.raises(raw_orchestrator.migration_od.MigrationOdIncompleteError):
+        cli.main(("update", "--latest"))
+    assert clean_calls == []
+    assert len(alerts) == 1
+    assert alerts[0][0] == "failure"
+    assert "202607" in str(alerts[0][1]["error"])
+    assert "1200000000" in str(alerts[0][1]["error"])
+
+
 def test_clean_command_parses_rebuild_periods(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

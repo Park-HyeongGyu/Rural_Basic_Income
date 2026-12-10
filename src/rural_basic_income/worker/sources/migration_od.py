@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 import csv
+import gzip
 import json
 import logging
 import math
 import random
 import time
 from http.client import BadStatusLine, IncompleteRead, RemoteDisconnected
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, unquote
@@ -89,6 +91,10 @@ class MigrationOdApiError(RuntimeError):
     """Raised when the migration OD API response violates the source contract."""
 
 
+class MigrationOdIncompleteError(MigrationOdApiError):
+    """A partially fetched month must fail, even if a later request is unavailable."""
+
+
 @dataclass(frozen=True)
 class SidoCode:
     api_code: str
@@ -114,34 +120,115 @@ class MigrationOdPage:
         return self.result_code == "3"
 
 
-def load_sido_codes(path: Path = SIDO_CODES_PATH) -> tuple[SidoCode, ...]:
+def load_sido_codes(
+    path: Path = SIDO_CODES_PATH,
+    *,
+    period: str,
+) -> tuple[SidoCode, ...]:
+    validated_period = validate_period(period)
     with path.open("r", encoding="utf-8-sig", newline="") as csv_file:
         rows = list(csv.DictReader(csv_file))
 
-    required_columns = ["api_code", "region_sido", "request_order"]
+    required_columns = [
+        "api_code",
+        "region_sido",
+        "request_order",
+        "valid_from",
+        "valid_to",
+    ]
     if not rows:
         raise MigrationOdApiError(f"{path} must contain at least one sido code")
     if list(rows[0]) != required_columns:
         raise MigrationOdApiError(f"{path} must have columns {required_columns}")
 
-    codes = tuple(
-        sorted(
-            (
-                SidoCode(
-                    api_code=row["api_code"].strip(),
-                    region_sido=row["region_sido"].strip(),
-                    request_order=int(row["request_order"]),
-                )
-                for row in rows
-            ),
-            key=lambda item: item.request_order,
+    active_codes = []
+    for row in rows:
+        try:
+            valid_from = validate_period(row["valid_from"].strip())
+            valid_to = row["valid_to"].strip()
+            if valid_to:
+                validate_period(valid_to)
+                if valid_to < valid_from:
+                    raise ValueError("valid_to is before valid_from")
+            code = SidoCode(
+                api_code=row["api_code"].strip(),
+                region_sido=row["region_sido"].strip(),
+                request_order=int(row["request_order"]),
+            )
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise MigrationOdApiError(f"invalid migration OD sido profile: {path}") from exc
+        if (
+            len(code.api_code) != 10
+            or not code.api_code.isdigit()
+            or not code.api_code.endswith("00000000")
+            or not code.region_sido
+            or code.request_order < 1
+        ):
+            raise MigrationOdApiError(f"invalid migration OD sido code: {code}")
+        if valid_from <= validated_period and (
+            not valid_to or validated_period <= valid_to
+        ):
+            active_codes.append(code)
+
+    codes = tuple(sorted(active_codes, key=lambda item: item.request_order))
+    expected_count = 17 if validated_period < "202607" else 16
+    if len(codes) != expected_count:
+        raise MigrationOdApiError(
+            "migration OD incomplete sido profile: "
+            f"period={validated_period} expected={expected_count} actual={len(codes)}"
         )
-    )
-    if len(codes) != 17:
-        raise MigrationOdApiError(f"{path} must contain 17 sido codes")
-    if any(len(code.api_code) != 10 or not code.api_code.isdigit() for code in codes):
-        raise MigrationOdApiError("migration OD sido codes must be 10 digit strings")
+    if len({code.api_code for code in codes}) != len(codes):
+        raise MigrationOdApiError("migration OD active sido codes must be unique")
+    if len({code.request_order for code in codes}) != len(codes):
+        raise MigrationOdApiError("migration OD active request orders must be unique")
+    prefixes = {code.prefix for code in codes}
+    if validated_period < "202607":
+        valid_regions = {"29", "46"} <= prefixes and "12" not in prefixes
+    else:
+        valid_regions = "12" in prefixes and not ({"29", "46"} & prefixes)
+    if not valid_regions:
+        raise MigrationOdApiError(
+            f"migration OD sido profile does not match reform period={validated_period}"
+        )
     return codes
+
+
+def validate_month_coverage(
+    period: str,
+    sido_codes: tuple[SidoCode, ...],
+    scope_row_counts: Mapping[tuple[str, str], int],
+) -> None:
+    expected_scopes = {
+        (destination.api_code, origin.api_code)
+        for destination in sido_codes
+        for origin in sido_codes
+    }
+    if set(scope_row_counts) != expected_scopes:
+        raise MigrationOdIncompleteError(
+            "migration OD did not complete every scope: "
+            f"period={period} expected={len(expected_scopes)} "
+            f"completed={len(scope_row_counts)}"
+        )
+    if not any(scope_row_counts.values()):
+        raise SourcePeriodUnavailable(
+            f"migration OD source returned no rows for every scope in {period}"
+        )
+    destinations = {d for (d, _), rows in scope_row_counts.items() if rows > 0}
+    origins = {o for (_, o), rows in scope_row_counts.items() if rows > 0}
+    missing_destinations = [
+        f"{code.region_sido}({code.api_code})"
+        for code in sido_codes if code.api_code not in destinations
+    ]
+    missing_origins = [
+        f"{code.region_sido}({code.api_code})"
+        for code in sido_codes if code.api_code not in origins
+    ]
+    if missing_destinations or missing_origins:
+        raise MigrationOdIncompleteError(
+            "migration OD incomplete month: "
+            f"period={period} missing_destination_sidos={missing_destinations} "
+            f"missing_origin_sidos={missing_origins}"
+        )
 
 
 def build_migration_od_url(
@@ -359,11 +446,21 @@ def fetch_migration_od_page(
         timeout=timeout,
         max_retries=max_retries,
     )
+    return parse_migration_od_page(params, payload)
+
+
+def parse_migration_od_page(
+    params: dict[str, str],
+    payload: dict[str, Any],
+) -> MigrationOdPage:
     head = parse_response_head(payload)
     result_code = normalize_result_code(head.get("resultCode"))
     result_msg = str(head.get("resultMsg") or "")
 
     if result_code == "3":
+        rows = parse_response_items(payload)
+        if rows or str(head.get("totalCount", "0")) != "0":
+            raise MigrationOdIncompleteError("migration OD inconsistent NODATA response")
         return MigrationOdPage(
             request_params=params,
             payload=payload,
@@ -379,7 +476,12 @@ def fetch_migration_od_page(
         raise SourcePeriodUnavailable(message)
 
     rows = parse_response_items(payload)
-    total_count = int(head.get("totalCount") or len(rows) or 0)
+    try:
+        total_count = int(head["totalCount"])
+        if total_count < 0:
+            raise ValueError("negative totalCount")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise MigrationOdIncompleteError("migration OD invalid totalCount") from exc
     return MigrationOdPage(
         request_params=params,
         payload=payload,
@@ -624,66 +726,75 @@ def mark_migration_od_period_success(
     )
 
 
-def stream_scope_pages_to_raw(
-    connection: Connection,
+def validate_page_sequence(
+    page: MigrationOdPage,
+    *,
+    page_number: int,
+    total_count: int,
+    page_size: int,
+) -> None:
+    head = parse_response_head(page.payload)
+    try:
+        actual_page = int(head["pageNo"])
+        actual_size = int(head["numOfRows"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise MigrationOdIncompleteError("migration OD invalid pagination metadata") from exc
+    if page.nodata and page_number > 1:
+        raise MigrationOdIncompleteError(
+            "migration OD returned NODATA after a successful first page"
+        )
+    if (
+        actual_page != page_number
+        or actual_size != page_size
+        or page.total_count != total_count
+    ):
+        raise MigrationOdIncompleteError(
+            "migration OD pagination changed: "
+            f"request={page.request_params} expected_page={page_number} "
+            f"expected_total={total_count} actual_total={page.total_count} "
+            f"expected_page_size={page_size} actual_head={head}"
+        )
+    expected_rows = min(page_size, max(0, total_count - (page_number - 1) * page_size))
+    if len(page.rows) != expected_rows:
+        raise MigrationOdIncompleteError(
+            "migration OD page row count mismatch: "
+            f"request={page.request_params} expected={expected_rows} actual={len(page.rows)}"
+        )
+
+
+def iter_scope_pages(
     period: str,
     *,
     destination: SidoCode,
     origin: SidoCode,
-    chunk_index: int,
-    downloaded_at: str,
     per_page: int = DEFAULT_PER_PAGE,
+    page_workers: int = DEFAULT_PAGE_WORKERS,
     timeout: float = 30,
     max_retries: int = 5,
     request_sleep_seconds: float = DEFAULT_REQUEST_SLEEP_SECONDS,
-) -> tuple[int, int, bool]:
-    LOGGER.info(
-        "migration OD streaming scope start period=%s destination=%s origin=%s",
-        period,
-        destination.region_sido,
-        origin.region_sido,
-    )
+) -> Iterator[MigrationOdPage]:
+    if page_workers < 1:
+        raise ValueError("page_workers must be at least 1")
     first_page = fetch_migration_od_page(
         period,
         destination_code=destination.api_code,
         origin_code=origin.api_code,
-        page=1,
         per_page=per_page,
         timeout=timeout,
         max_retries=max_retries,
     )
-    chunk_index += 1
-    insert_payload_page(
-        connection,
-        period=period,
-        chunk_index=chunk_index,
-        page=first_page,
+    try:
+        page_size = int(parse_response_head(first_page.payload)["numOfRows"])
+        if page_size < 1:
+            raise ValueError("nonpositive page size")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise MigrationOdIncompleteError("migration OD invalid page size") from exc
+    validate_page_sequence(
+        first_page,
+        page_number=1,
+        total_count=first_page.total_count,
+        page_size=page_size,
     )
-    if first_page.nodata:
-        LOGGER.info(
-            "migration OD streaming scope nodata period=%s destination=%s origin=%s",
-            period,
-            destination.region_sido,
-            origin.region_sido,
-        )
-        return chunk_index, 0, True
-
-    total_pages = (
-        math.ceil(first_page.total_count / per_page)
-        if first_page.total_count
-        else 1
-    )
-    LOGGER.info(
-        "migration OD streaming scope pagination period=%s destination=%s "
-        "origin=%s total_count=%d total_pages=%d per_page=%d",
-        period,
-        destination.region_sido,
-        origin.region_sido,
-        first_page.total_count,
-        total_pages,
-        per_page,
-    )
-
     seen_keys: set[tuple[str, str, str]] = set()
     validate_scope_page_rows(
         first_page.rows,
@@ -692,94 +803,132 @@ def stream_scope_pages_to_raw(
         origin_code=origin.api_code,
         seen_keys=seen_keys,
     )
-    inserted_row_count = len(first_page.rows)
-    insert_raw_page_rows(
-        connection,
-        period=period,
-        rows=first_page.rows,
-        downloaded_at=downloaded_at,
-    )
+    yield first_page
+    if first_page.nodata:
+        return
 
-    if request_sleep_seconds > 0 and total_pages > 1:
-        time.sleep(request_sleep_seconds)
-
-    for page_number in range(2, total_pages + 1):
-        LOGGER.info(
-            "migration OD streaming page start period=%s destination=%s "
-            "origin=%s page=%d/%d",
-            period,
-            destination.region_sido,
-            origin.region_sido,
-            page_number,
-            total_pages,
-        )
-        page = fetch_migration_od_page(
-            period,
-            destination_code=destination.api_code,
-            origin_code=origin.api_code,
-            page=page_number,
-            per_page=per_page,
-            timeout=timeout,
-            max_retries=max_retries,
-        )
-        if page.nodata:
-            raise MigrationOdApiError(
-                "migration OD returned NODATA after a successful first page: "
-                f"period={period} destination={destination.api_code} "
-                f"origin={origin.api_code} page={page_number}"
-            )
-        chunk_index += 1
-        insert_payload_page(
-            connection,
-            period=period,
-            chunk_index=chunk_index,
-            page=page,
-        )
-        validate_scope_page_rows(
-            page.rows,
-            period=period,
-            destination_code=destination.api_code,
-            origin_code=origin.api_code,
-            seen_keys=seen_keys,
-        )
-        inserted_row_count += len(page.rows)
-        insert_raw_page_rows(
-            connection,
-            period=period,
-            rows=page.rows,
-            downloaded_at=downloaded_at,
-        )
-        LOGGER.info(
-            "migration OD streaming page complete period=%s destination=%s "
-            "origin=%s page=%d/%d rows=%d",
-            period,
-            destination.region_sido,
-            origin.region_sido,
-            page_number,
-            total_pages,
-            len(page.rows),
-        )
-        if request_sleep_seconds > 0 and page_number < total_pages:
-            time.sleep(request_sleep_seconds)
-
-    if inserted_row_count != first_page.total_count:
-        raise MigrationOdApiError(
-            "migration OD row count mismatch: "
-            f"period={period} destination={destination.api_code} "
-            f"origin={origin.api_code} expected={first_page.total_count} "
-            f"actual={inserted_row_count}"
-        )
-
+    total_pages = max(1, math.ceil(first_page.total_count / page_size))
     LOGGER.info(
-        "migration OD streaming scope complete period=%s destination=%s "
-        "origin=%s pages=%d rows=%d",
+        "migration OD scope period=%s destination=%s origin=%s rows=%d pages=%d",
         period,
         destination.region_sido,
         origin.region_sido,
+        first_page.total_count,
         total_pages,
-        inserted_row_count,
     )
-    return chunk_index, inserted_row_count, False
+
+    def fetch_remaining_page(page_number: int) -> MigrationOdPage:
+        try:
+            return fetch_migration_od_page(
+                period,
+                destination_code=destination.api_code,
+                origin_code=origin.api_code,
+                page=page_number,
+                per_page=per_page,
+                timeout=timeout,
+                max_retries=max_retries,
+            )
+        except SourcePeriodUnavailable as exc:
+            raise MigrationOdIncompleteError(
+                "migration OD incomplete scope: "
+                f"period={period} destination={destination.api_code} "
+                f"origin={origin.api_code} page={page_number}: {exc}"
+            ) from exc
+
+    # Keep only a bounded batch of responses in memory, including in the
+    # optional parallel downloader. The CLI spool uses one page at a time.
+    workers = min(page_workers, max(1, total_pages - 1))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        for start in range(2, total_pages + 1, workers):
+            if request_sleep_seconds > 0:
+                time.sleep(request_sleep_seconds)
+            numbers = range(start, min(start + workers, total_pages + 1))
+            if workers == 1:
+                pages = [fetch_remaining_page(start)]
+            else:
+                pages = list(executor.map(fetch_remaining_page, numbers))
+            for page_number, page in zip(numbers, pages):
+                validate_page_sequence(
+                    page,
+                    page_number=page_number,
+                    total_count=first_page.total_count,
+                    page_size=page_size,
+                )
+                validate_scope_page_rows(
+                    page.rows,
+                    period=period,
+                    destination_code=destination.api_code,
+                    origin_code=origin.api_code,
+                    seen_keys=seen_keys,
+                )
+                LOGGER.info(
+                    "migration OD page fetched period=%s destination=%s origin=%s "
+                    "page=%d/%d rows=%d",
+                    period, destination.region_sido, origin.region_sido,
+                    page_number, total_pages, len(page.rows),
+                )
+                yield page
+
+
+@dataclass(frozen=True)
+class MigrationOdSpool:
+    page_paths: tuple[Path, ...]
+    row_count: int
+
+
+def spool_migration_od(
+    period: str,
+    *,
+    sido_codes: tuple[SidoCode, ...],
+    directory: Path,
+    per_page: int,
+    timeout: float,
+    max_retries: int,
+    request_sleep_seconds: float,
+) -> MigrationOdSpool:
+    paths = []
+    scope_row_counts: dict[tuple[str, str], int] = {}
+    row_count = 0
+    for destination in sido_codes:
+        for origin in sido_codes:
+            scope_rows = 0
+            try:
+                for page in iter_scope_pages(
+                    period,
+                    destination=destination,
+                    origin=origin,
+                    per_page=per_page,
+                    timeout=timeout,
+                    max_retries=max_retries,
+                    request_sleep_seconds=request_sleep_seconds,
+                ):
+                    path = directory / f"{len(paths) + 1:05d}.json.gz"
+                    with gzip.open(path, "wt", encoding="utf-8", compresslevel=3) as output:
+                        json.dump(
+                            {"request_params": page.request_params, "payload": page.payload},
+                            output,
+                            ensure_ascii=False,
+                        )
+                    paths.append(path)
+                    scope_rows += len(page.rows)
+                    row_count += len(page.rows)
+            except SourcePeriodUnavailable as exc:
+                if row_count:
+                    raise MigrationOdIncompleteError(
+                        "migration OD incomplete month: "
+                        f"period={period} destination={destination.api_code} "
+                        f"origin={origin.api_code}: {exc}"
+                    ) from exc
+                raise
+            scope_row_counts[(destination.api_code, origin.api_code)] = scope_rows
+            LOGGER.info(
+                "migration OD scope fetched period=%s destination=%s origin=%s "
+                "rows=%d completed=%d/%d",
+                period, destination.region_sido, origin.region_sido, scope_rows,
+                len(scope_row_counts), len(sido_codes) ** 2,
+            )
+    validate_month_coverage(period, sido_codes, scope_row_counts)
+    return MigrationOdSpool(tuple(paths), row_count)
 
 
 def write_migration_od_source_period(
@@ -797,126 +946,81 @@ def write_migration_od_source_period(
 ) -> raw_writer.RawWriteResult:
     validated_period = validate_period(period)
     db_engine = engine or get_engine()
-    sido_codes = load_sido_codes(sido_codes_path)
-    expected_scope_count = len(sido_codes) * len(sido_codes)
-    downloaded_at = datetime.now(UTC).isoformat()
+    sido_codes = load_sido_codes(sido_codes_path, period=validated_period)
+    empty_download = make_empty_download(validated_period)
+    if not force:
+        # This is a read-only preflight. Recheck under the publish lock below
+        # in case another writer completes this month while we download.
+        with db_engine.connect() as connection:
+            existing = (
+                raw_writer.successful_row_count(connection, empty_download)
+                if raw_writer.table_exists(connection, "metadata", "download_status")
+                else None
+            )
+        if existing is not None:
+            return raw_writer.RawWriteResult(SOURCE_NAME, validated_period, "skipped", existing)
+
     if page_workers not in (None, 1) or scope_workers not in (None, 1):
         LOGGER.warning(
-            "migration OD streaming write ignores worker concurrency options "
-            "for memory safety page_workers=%s scope_workers=%s",
-            page_workers,
-            scope_workers,
+            "migration OD CLI spool uses sequential requests for memory safety "
+            "page_workers=%s scope_workers=%s", page_workers, scope_workers,
         )
-
-    LOGGER.info(
-        "migration OD streaming write start period=%s scopes=%d per_page=%d "
-        "force=%s",
-        validated_period,
-        expected_scope_count,
-        per_page,
-        force,
-    )
-    empty_download = make_empty_download(validated_period)
-    try:
+    downloaded_at = datetime.now(UTC).isoformat()
+    with TemporaryDirectory(prefix="rbi-migration-od-") as directory:
+        spool = spool_migration_od(
+            validated_period,
+            sido_codes=sido_codes,
+            directory=Path(directory),
+            per_page=per_page,
+            timeout=timeout,
+            max_retries=max_retries,
+            request_sleep_seconds=request_sleep_seconds,
+        )
+        LOGGER.info(
+            "migration OD fetch complete period=%s scopes=%d pages=%d rows=%d",
+            validated_period, len(sido_codes) ** 2, len(spool.page_paths), spool.row_count,
+        )
+        # All network calls and completeness checks finish before any write
+        # transaction. Raw JSON, raw rows and status are published together.
         with db_engine.begin() as connection:
             raw_writer.create_writer_tables(connection)
             raw_writer.acquire_source_period_name_lock(
-                connection,
-                SOURCE_NAME,
-                validated_period,
+                connection, SOURCE_NAME, validated_period,
             )
-            LOGGER.info(
-                "migration OD streaming write lock acquired period=%s",
-                validated_period,
-            )
-
-            existing_row_count = raw_writer.successful_row_count(
-                connection,
-                empty_download,
-            )
-            if existing_row_count is not None and not force:
-                LOGGER.info(
-                    "migration OD streaming write skipped existing period=%s rows=%d",
-                    validated_period,
-                    existing_row_count,
-                )
+            existing = raw_writer.successful_row_count(connection, empty_download)
+            if existing is not None and not force:
                 return raw_writer.RawWriteResult(
-                    source_name=SOURCE_NAME,
-                    period=validated_period,
-                    status="skipped",
-                    row_count=existing_row_count,
+                    SOURCE_NAME, validated_period, "skipped", existing,
                 )
-
             raw_writer.ensure_raw_table(connection, RAW_TABLE, RAW_COLUMNS)
             if force:
                 raw_writer.delete_existing_source_period(connection, empty_download)
-
-            chunk_index = 0
-            raw_row_count = 0
-            completed_scope_count = 0
-            nodata_scope_count = 0
-            for destination in sido_codes:
-                for origin in sido_codes:
-                    chunk_index, scope_rows, nodata = stream_scope_pages_to_raw(
-                        connection,
-                        validated_period,
-                        destination=destination,
-                        origin=origin,
-                        chunk_index=chunk_index,
-                        downloaded_at=downloaded_at,
-                        per_page=per_page,
-                        timeout=timeout,
-                        max_retries=max_retries,
-                        request_sleep_seconds=request_sleep_seconds,
-                    )
-                    completed_scope_count += 1
-                    raw_row_count += scope_rows
-                    if nodata:
-                        nodata_scope_count += 1
-
-            if completed_scope_count != expected_scope_count:
-                raise MigrationOdApiError(
-                    "migration OD did not complete every scope: "
-                    f"completed={completed_scope_count}"
+            inserted_rows = 0
+            for chunk_index, path in enumerate(spool.page_paths, start=1):
+                with gzip.open(path, "rt", encoding="utf-8") as source:
+                    saved_page = json.load(source)
+                page = parse_migration_od_page(
+                    saved_page["request_params"], saved_page["payload"],
                 )
-            if nodata_scope_count == completed_scope_count:
-                raise SourcePeriodUnavailable(
-                    "migration OD source returned NODATA for every scope "
-                    f"in {validated_period}"
+                insert_payload_page(
+                    connection, period=validated_period, chunk_index=chunk_index, page=page,
                 )
-
+                insert_raw_page_rows(
+                    connection, period=validated_period, rows=page.rows,
+                    downloaded_at=downloaded_at,
+                )
+                inserted_rows += len(page.rows)
+            if inserted_rows != spool.row_count:
+                raise MigrationOdIncompleteError(
+                    f"migration OD spool row count mismatch in {validated_period}"
+                )
             mark_migration_od_period_success(
-                connection,
-                period=validated_period,
-                row_count=raw_row_count,
+                connection, period=validated_period, row_count=inserted_rows,
             )
-    except SourcePeriodUnavailable as exc:
-        LOGGER.warning(
-            "migration OD streaming write unavailable period=%s "
-            "transaction=rollback message=%s",
-            validated_period,
-            exc,
-        )
-        raise
-    except Exception:
-        LOGGER.exception(
-            "migration OD streaming write failed period=%s transaction=rollback",
-            validated_period,
-        )
-        raise
-
     LOGGER.info(
-        "migration OD streaming write committed period=%s rows=%d chunks=%d",
-        validated_period,
-        raw_row_count,
-        chunk_index,
+        "migration OD publish committed period=%s rows=%d", validated_period, inserted_rows,
     )
-    return raw_writer.RawWriteResult(
-        source_name=SOURCE_NAME,
-        period=validated_period,
-        status="written",
-        row_count=raw_row_count,
-    )
+    return raw_writer.RawWriteResult(SOURCE_NAME, validated_period, "written", inserted_rows)
 
 
 def fetch_scope_pages(
@@ -930,149 +1034,18 @@ def fetch_scope_pages(
     max_retries: int = 5,
     request_sleep_seconds: float = DEFAULT_REQUEST_SLEEP_SECONDS,
 ) -> tuple[list[PayloadChunk], list[dict[str, Any]], bool]:
-    if page_workers < 1:
-        raise ValueError("page_workers must be at least 1")
-    LOGGER.info(
-        "migration OD scope fetch start period=%s destination=%s origin=%s",
-        period,
-        destination.region_sido,
-        origin.region_sido,
-    )
-    first_page = fetch_migration_od_page(
-        period,
-        destination_code=destination.api_code,
-        origin_code=origin.api_code,
-        page=1,
-        per_page=per_page,
-        timeout=timeout,
-        max_retries=max_retries,
-    )
-    chunks = [payload_chunk_for_page(first_page)]
-    if first_page.nodata:
-        LOGGER.info(
-            "migration OD scope nodata period=%s destination=%s origin=%s",
-            period,
-            destination.region_sido,
-            origin.region_sido,
-        )
-        return chunks, [], True
-
-    total_pages = (
-        math.ceil(first_page.total_count / per_page)
-        if first_page.total_count
-        else 1
-    )
-    LOGGER.info(
-        "migration OD scope pagination period=%s destination=%s origin=%s "
-        "total_count=%d total_pages=%d per_page=%d",
-        period,
-        destination.region_sido,
-        origin.region_sido,
-        first_page.total_count,
-        total_pages,
-        per_page,
-    )
-    rows = list(first_page.rows)
-    if request_sleep_seconds > 0 and total_pages > 1:
-        time.sleep(request_sleep_seconds)
-
-    page_numbers = range(2, total_pages + 1)
-    effective_page_workers = min(page_workers, total_pages - 1)
-
-    def fetch_remaining_page(page_number: int) -> tuple[int, MigrationOdPage]:
-        LOGGER.info(
-            "migration OD page fetch start period=%s destination=%s origin=%s "
-            "page=%d/%d",
-            period,
-            destination.region_sido,
-            origin.region_sido,
-            page_number,
-            total_pages,
-        )
-        page = fetch_migration_od_page(
-            period,
-            destination_code=destination.api_code,
-            origin_code=origin.api_code,
-            page=page_number,
-            per_page=per_page,
-            timeout=timeout,
-            max_retries=max_retries,
-        )
-        return page_number, page
-
-    if effective_page_workers <= 1:
-        remaining_pages = [
-            fetch_remaining_page(page_number)
-            for page_number in page_numbers
-        ]
-    else:
-        with ThreadPoolExecutor(max_workers=effective_page_workers) as executor:
-            futures = [
-                executor.submit(fetch_remaining_page, page_number)
-                for page_number in page_numbers
-            ]
-            remaining_pages = [future.result() for future in as_completed(futures)]
-
-    for page_number, page in sorted(remaining_pages, key=lambda item: item[0]):
-        if page.nodata:
-            raise MigrationOdApiError(
-                "migration OD returned NODATA after a successful first page: "
-                f"period={period} destination={destination.api_code} "
-                f"origin={origin.api_code} page={page_number}"
-            )
+    chunks = []
+    rows = []
+    nodata = False
+    for page in iter_scope_pages(
+        period, destination=destination, origin=origin, per_page=per_page,
+        page_workers=page_workers, timeout=timeout, max_retries=max_retries,
+        request_sleep_seconds=request_sleep_seconds,
+    ):
         chunks.append(payload_chunk_for_page(page))
         rows.extend(page.rows)
-        LOGGER.info(
-            "migration OD page fetch complete period=%s destination=%s origin=%s "
-            "page=%d/%d rows=%d",
-            period,
-            destination.region_sido,
-            origin.region_sido,
-            page_number,
-            total_pages,
-            len(page.rows),
-        )
-        if request_sleep_seconds > 0 and page_number < total_pages:
-            time.sleep(request_sleep_seconds)
-
-    if len(rows) != first_page.total_count:
-        raise MigrationOdApiError(
-            "migration OD row count mismatch: "
-            f"period={period} destination={destination.api_code} "
-            f"origin={origin.api_code} expected={first_page.total_count} "
-            f"actual={len(rows)}"
-        )
-
-    seen_keys: set[tuple[str, str, str]] = set()
-    for row in rows:
-        validate_raw_row(
-            row,
-            period=period,
-            destination_code=destination.api_code,
-            origin_code=origin.api_code,
-        )
-        row_key = (
-            str(row.get("statsYm") or ""),
-            str(row.get("mvinAdmmCd") or ""),
-            str(row.get("mvtAdmmCd") or ""),
-        )
-        if row_key in seen_keys:
-            raise MigrationOdApiError(
-                "migration OD duplicate row key across pages/scopes: "
-                f"{row_key}"
-            )
-        seen_keys.add(row_key)
-
-    LOGGER.info(
-        "migration OD scope fetch complete period=%s destination=%s origin=%s "
-        "pages=%d rows=%d",
-        period,
-        destination.region_sido,
-        origin.region_sido,
-        total_pages,
-        len(rows),
-    )
-    return chunks, rows, False
+        nodata = page.nodata
+    return chunks, rows, nodata
 
 
 def download_migration_od(
@@ -1089,7 +1062,7 @@ def download_migration_od(
     validated_period = validate_period(period)
     if scope_workers < 1:
         raise ValueError("scope_workers must be at least 1")
-    sido_codes = load_sido_codes(sido_codes_path)
+    sido_codes = load_sido_codes(sido_codes_path, period=validated_period)
     all_chunks: list[PayloadChunk] = []
     all_rows: list[dict[str, Any]] = []
     nodata_scope_count = 0
@@ -1131,20 +1104,37 @@ def download_migration_od(
         return scope_index, chunks, rows, nodata
 
     effective_scope_workers = min(scope_workers, len(scopes))
+    scope_results = []
+    unavailable_errors = []
     if effective_scope_workers <= 1:
-        scope_results = [
-            fetch_scope(scope_index, destination, origin)
-            for scope_index, destination, origin in scopes
-        ]
+        for scope_index, destination, origin in scopes:
+            try:
+                scope_results.append(fetch_scope(scope_index, destination, origin))
+            except SourcePeriodUnavailable as exc:
+                unavailable_errors.append(exc)
+                break
     else:
         with ThreadPoolExecutor(max_workers=effective_scope_workers) as executor:
             futures = [
                 executor.submit(fetch_scope, scope_index, destination, origin)
                 for scope_index, destination, origin in scopes
             ]
-            scope_results = [future.result() for future in as_completed(futures)]
+            for future in as_completed(futures):
+                try:
+                    scope_results.append(future.result())
+                except SourcePeriodUnavailable as exc:
+                    unavailable_errors.append(exc)
 
-    for _scope_index, chunks, rows, nodata in sorted(
+    if unavailable_errors:
+        if any(rows for _, _, rows, _ in scope_results):
+            raise MigrationOdIncompleteError(
+                "migration OD incomplete month: "
+                f"period={validated_period}: {unavailable_errors[0]}"
+            ) from unavailable_errors[0]
+        raise unavailable_errors[0]
+
+    scope_row_counts = {}
+    for scope_index, chunks, rows, nodata in sorted(
         scope_results,
         key=lambda item: item[0],
     ):
@@ -1153,16 +1143,10 @@ def download_migration_od(
             nodata_scope_count += 1
         all_chunks.extend(chunks)
         all_rows.extend(rows)
+        _, destination, origin = scopes[scope_index]
+        scope_row_counts[(destination.api_code, origin.api_code)] = len(rows)
 
-    if completed_scope_count != len(scopes):
-        raise MigrationOdApiError(
-            "migration OD did not complete every scope: "
-            f"completed={completed_scope_count}"
-        )
-    if nodata_scope_count == completed_scope_count:
-        raise SourcePeriodUnavailable(
-            f"migration OD source returned NODATA for every scope in {validated_period}"
-        )
+    validate_month_coverage(validated_period, sido_codes, scope_row_counts)
 
     raw_rows = rows_to_raw_rows(all_rows)
     LOGGER.info(

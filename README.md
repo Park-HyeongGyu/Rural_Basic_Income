@@ -331,12 +331,29 @@ O = origin      = mvt  = 전출지 = 출발지
 D = destination = mvin = 전입지 = 도착지
 ```
 
-한 달은 17개 도착 시도 x 17개 출발 시도, 총 289개 scope를 모두 시도한 뒤에만 성공 source-period로 기록합니다. 일부 scope의 `NODATA`는 0건으로 허용하지만, 전체 scope가 `NODATA`이면 아직 공개되지 않은 월로 보고 다음 실행에서 재시도합니다.
+시도 코드는 `migration_od_sido_codes.csv`의 유효 기간에 따라 요청 월별로 선택합니다.
+지원하는 수집 기간은 2024년 1월부터이며, 2026년 6월까지는 기존 17개 시도의
+289개 조합, 2026년 7월부터는 `1200000000` 전남광주통합특별시를 포함한
+16개 시도의 256개 조합을 수집합니다. 출발지와 도착지 양쪽에 같은 월별
+목록을 적용하고 같은 시도 내부 조합도 포함합니다.
+
+모든 조합·페이지를 받았고 API가 보고한 행 수와 실제 행 수가 일치하며,
+모든 유효 시도가 출발지·도착지 양쪽에 존재해야 성공으로 기록합니다.
+일부 조합의 정상 `NODATA`는 0건으로 허용합니다. 전체가 0건인 미공개 월은
+다음 실행에서 재시도하지만, 특정 시도가 통째로 빠지거나 이미 받은 자료의
+나머지 페이지·조합을 받지 못하면 오류로 처리해 기존 실패 알림 경로로 전달합니다.
+
+CLI는 응답을 임시 압축 파일에 수집하고 검증한 뒤, 네트워크 요청 없이
+하나의 source × month transaction에서 `raw_json`, `raw`, 성공 상태를
+함께 반영합니다. 수집이나 반영이 실패하면 기존 성공 자료를 유지합니다.
 
 `migration_od`는 기본 `rbi update --latest` source/dataset에 포함됩니다.
 기존에 성공한 source-period는 `metadata.download_status.status = 1`을 기준으로
 skip하므로, `RBI_LATEST_START_PERIOD`나 `--start-period`를 과거로 당기면 이미
 받은 월은 유지하고 빠진 과거 월만 추가로 받습니다.
+개편 전 코드로 불완전하게 수집됐지만 이미 성공 처리된 2026년 7월 이후
+자료는 `--force-raw`로 다시 받아야 합니다. 기존 clean도 갱신하려면 아래의
+`migration_od,migration_web --rebuild`를 별도로 실행합니다.
 
 ```bash
 .venv/bin/rbi update \
