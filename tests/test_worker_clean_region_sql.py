@@ -16,6 +16,7 @@ import pytest
 from psycopg import sql
 
 from rural_basic_income.worker.sources.migration_od_schema import RAW_COLUMNS
+from rural_basic_income.worker.sources.local_currency import RAW_COLUMNS as LC_RAW_COLUMNS
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,6 +38,7 @@ SOURCE_COLUMNS = {
         "powerUsage", "bill", "unitCost", "cntrPwr",
     ),
     "migration_od": RAW_COLUMNS,
+    "local_currency": LC_RAW_COLUMNS,
 }
 OUTCOMES = {
     "household": "household",
@@ -336,3 +338,81 @@ def test_od_integrated_region_guard_preserves_previous_clean(
     assert caught.value.diag.constraint_name == "no_unmapped_migration_od_region"
     connection.rollback()
     assert connection.execute("SELECT * FROM pg_temp.clean_inflow").fetchall() == before
+
+
+def prepare_local_currency(connection):
+    create_raw(connection, "local_currency")
+    connection.execute(
+        "CREATE TEMP TABLE local_currency_region_code (usage_rgn_cd text PRIMARY KEY, "
+        "region_sido text, region_sigungu text, drop_reason text, mapping_note text)"
+    )
+    path = ROOT / "src/rural_basic_income/worker/resources/local_currency_region_codes.csv"
+    with path.open(encoding="utf-8-sig", newline="") as source:
+        connection.cursor().executemany(
+            "INSERT INTO local_currency_region_code VALUES (%s,%s,%s,%s,%s)",
+            [tuple(row.values()) for row in csv.DictReader(source)],
+        )
+
+
+def insert_local_currency(connection, period, code, amount, count, *, sex="F", age="02"):
+    insert_raw(connection, "local_currency", dict(
+        crtr_ym=period, usage_rgn_cd=code, emd_cd=f"{code}001", emd_nm="",
+        par_gend=sex, par_ag=age, stlm_amt=amount, stlm_nocs=count,
+        card_use_amt=amount, mbl_use_amt=0, mbl_user_cnt=0,
+    ))
+
+
+def local_currency_rows(connection):
+    return {
+        suffix: connection.execute(sql.SQL("SELECT * FROM pg_temp.{} ORDER BY 1,2,3,4,5").format(
+            sql.Identifier(f"clean_local_currency{suffix}"),
+        )).fetchall()
+        for suffix in ("", "_sex", "_age", "_sex_age")
+    }
+
+
+def test_local_currency_aggregation_and_explicit_month_rebuild(pg_connection):
+    connection = pg_connection
+    prepare_local_currency(connection)
+    insert_local_currency(connection, "202606", "29140", 100, 1)
+    insert_local_currency(connection, "202607", "29140", 110, 11)
+    insert_local_currency(connection, "202607", "29140", 220, 22, sex="M", age="03")
+    insert_local_currency(connection, "202607", "41111", 300, 3)
+    insert_local_currency(connection, "202607", "41113", 400, 4)
+    insert_local_currency(connection, "202607", "29000", 999999, 999999)
+    execute_clean(connection, "local_currency")
+    before = local_currency_rows(connection)
+    assert before[""] == [
+        (202606, "광주", "서구", 100, 1),
+        (202607, "경기", "수원시", 700, 7),
+        (202607, "광주", "서구", 330, 33),
+    ]
+    for suffix in ("_sex", "_age", "_sex_age"):
+        all_rows = [row for row in before[suffix] if all(value == "all" for value in row[3:-2])]
+        assert [row[:3] + row[-2:] for row in all_rows] == before[""]
+    connection.execute("UPDATE pg_temp.local_currency SET stlm_amt='1000' WHERE crtr_ym='202607' AND usage_rgn_cd='29140'")
+    execute_clean(connection, "local_currency")
+    assert local_currency_rows(connection) == before
+    for suffix in before:
+        connection.execute(sql.SQL("DELETE FROM pg_temp.{} WHERE date=202607").format(
+            sql.Identifier(f"clean_local_currency{suffix}"),
+        ))
+    execute_clean(connection, "local_currency")
+    after = local_currency_rows(connection)
+    for suffix in before:
+        assert [r for r in before[suffix] if r[0] == 202606] == [r for r in after[suffix] if r[0] == 202606]
+    assert (202607, "광주", "서구", 2000, 33) in after[""]
+
+
+def test_unknown_local_currency_code_rolls_back_clean(pg_connection):
+    connection = pg_connection
+    prepare_local_currency(connection)
+    insert_local_currency(connection, "202606", "29140", 100, 1)
+    execute_clean(connection, "local_currency")
+    before = local_currency_rows(connection)
+    insert_local_currency(connection, "202607", "99999", 200, 2)
+    with pytest.raises(psycopg.errors.CheckViolation) as caught:
+        execute_clean(connection, "local_currency")
+    assert caught.value.diag.constraint_name == "no_unmapped_local_currency_usage_rgn_cd"
+    connection.rollback()
+    assert local_currency_rows(connection) == before

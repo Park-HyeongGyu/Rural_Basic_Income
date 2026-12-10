@@ -320,7 +320,45 @@ Inspect source download status:
 .venv/bin/rbi status
 ```
 
-The worker writes raw payload chunks to `raw_json.payloads`, raw rows to `raw.*`, source-period metadata to `metadata.download_status`, and clean tables to `clean.*`. In `metadata.download_status`, `status = 1` means the source-period was written successfully and `status = 2` means the source returned no usable data or a non-standard response and will be retried on a later run.
+The worker writes raw payload chunks to `raw_json.payloads`, raw rows to `raw.*`, source-period metadata to `metadata.download_status`, and clean tables to `clean.*`. In `metadata.download_status`, `status = 1` means the source-period was written successfully and `status = 2` records a deferred or unavailable source-period that will be retried on a later run.
+
+### Local currency collection
+
+Local currency payments are monthly aggregates (`crtr_ym = YYYYMM`). A month's
+collection opens at **00:00 KST on the fifth day of the following month**. For
+example, `202611` can be collected from `2026-12-05T00:00:00+09:00`. This is the
+project's collection policy, not a provider guarantee that the month is final.
+The gate also applies to `--force-raw`; it does not change other sources' ranges
+or the host timer schedule. Deferred or unpublished months are retried by later
+`rbi update --latest` runs. Existing successful months are still skipped.
+
+Pagination uses the response's actual `perPage`, including when the API caps a
+request for 10,000 rows at 1,000 rows. Every page must have the expected page
+number and row count, a consistent monthly `matchCount` and page size, and rows
+inside the requested month/region. Repeated page contents are rejected. The
+collector requires the final row count to equal **`matchCount`**, the filtered
+month's count; `totalCount` covers the whole source and is not a substitute,
+including when `matchCount` is zero.
+
+All pages are downloaded and validated before opening the raw publication
+transaction. Page failures, inconsistent counts, authentication/API errors, and
+invalid responses fail the update through the existing failure notification
+path. A valid empty month remains unavailable and does not block other sources.
+Failed forced refreshes preserve the old raw rows, payloads, and success status.
+Updates do not automatically revisit successful months for later provider
+revisions, or replace existing clean rows.
+
+For previously incomplete local currency months from `202607`, explicitly
+refresh raw data and then rebuild the affected clean period range after checking
+the download results:
+
+```bash
+rbi update --sources local_currency --datasets local_currency \
+  --start-period 202607 --end-period YYYYMM --force-raw
+
+rbi clean --datasets local_currency \
+  --start-period 202607 --end-period YYYYMM --rebuild --export
+```
 
 ### Migration OD
 

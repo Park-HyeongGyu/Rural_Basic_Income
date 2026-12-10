@@ -1,12 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
-import math
 import random
 import time
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, unquote
@@ -18,7 +18,7 @@ from rural_basic_income.worker.download import (
     SourcePeriodDownload,
     SourcePeriodUnavailable,
 )
-from rural_basic_income.worker.periods import validate_period
+from rural_basic_income.worker.periods import next_month_period, validate_period
 
 # Source: data.go.kr 한국조폐공사 지역사랑상품권 결제정보.
 SOURCE_NAME = "local_currency"
@@ -30,6 +30,7 @@ LOCAL_CURRENCY_PAYMENTS_URL = (
     "https://apis.data.go.kr/B190001/localGiftsPaymentV3/paymentsV3"
 )
 DEFAULT_PER_PAGE = 10_000
+KOREA_TIMEZONE = timezone(timedelta(hours=9), name="KST")
 RETRYABLE_HTTP_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
 RETRYABLE_MESSAGE_MARKERS = (
     "too many",
@@ -67,6 +68,32 @@ class DataGoKrApiError(RuntimeError):
     """Raised when data.go.kr returns an unusable response."""
 
 
+class LocalCurrencyIncompleteError(DataGoKrApiError):
+    """Raised when a monthly response cannot be published in full."""
+
+
+def local_currency_available_from(period: str) -> datetime:
+    """Project collection policy, not a provider guarantee of finality."""
+    next_period = next_month_period(period)
+    return datetime(
+        int(next_period[:4]), int(next_period[4:6]), 5, tzinfo=KOREA_TIMEZONE,
+    )
+
+
+def ensure_local_currency_period_available(
+    period: str, *, now: datetime | None = None,
+) -> None:
+    available_from = local_currency_available_from(period)
+    current_time = now if now is not None else datetime.now(KOREA_TIMEZONE)
+    if current_time.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    if current_time < available_from:
+        raise SourcePeriodUnavailable(
+            f"local_currency period={period} collection deferred until "
+            f"{available_from.isoformat()} (next month, day 5 KST)"
+        )
+
+
 def data_go_kr_unavailable_message(payload: Mapping[str, Any]) -> str | None:
     response_header = payload.get("response", {}).get("header", {})
     code = (
@@ -87,9 +114,7 @@ def data_go_kr_unavailable_message(payload: Mapping[str, Any]) -> str | None:
     message_text = str(message)
     lowered_message = message_text.lower()
     if (
-        code_text
-        or "no data" in lowered_message
-        or "not found" in lowered_message
+        "no data" in lowered_message
         or "데이터가 존재하지" in message_text
         or "자료가 없습니다" in message_text
     ):
@@ -147,9 +172,9 @@ def validate_payload(payload: Mapping[str, Any]) -> None:
 
     response_header = payload.get("response", {}).get("header", {})
     result_code = response_header.get("resultCode")
-    if result_code is not None and str(result_code) not in {"0", "00"}:
+    if result_code is not None and str(result_code) not in {"0", "00", "200"}:
         result_msg = response_header.get("resultMsg")
-        raise SourcePeriodUnavailable(
+        raise DataGoKrApiError(
             f"data.go.kr rejected request: {result_code} {result_msg}"
         )
 
@@ -163,23 +188,25 @@ def validate_payload(payload: Mapping[str, Any]) -> None:
             or payload.get("errorMessage")
             or payload.get("msg")
         )
-        raise SourcePeriodUnavailable(
+        raise DataGoKrApiError(
             f"data.go.kr rejected request: {code_value} {message}"
         )
 
     success_keys = {"currentCount", "data", "matchCount", "page", "perPage", "totalCount"}
     if not success_keys.intersection(payload):
-        raise SourcePeriodUnavailable(f"Unexpected data.go.kr payload: {payload}")
+        raise DataGoKrApiError("Unexpected data.go.kr payload: missing page fields")
 
 
 def normalize_data_rows(data: Any) -> list[dict[str, Any]]:
     if data is None:
         return []
     if isinstance(data, list):
+        if not all(isinstance(row, Mapping) for row in data):
+            raise LocalCurrencyIncompleteError("data contains a non-object row")
         return [dict(row) for row in data]
     if isinstance(data, dict):
         return [dict(data)]
-    raise SourcePeriodUnavailable(f"Unexpected data field type: {type(data)}")
+    raise LocalCurrencyIncompleteError(f"Unexpected data field type: {type(data)}")
 
 
 def fetch_json_payload(
@@ -220,9 +247,7 @@ def fetch_json_payload(
                 )
                 continue
             message = f"data.go.kr request failed with HTTP {exc.code}"
-            if response_text:
-                message = f"{message}: {response_text[:300]}"
-            raise SourcePeriodUnavailable(message) from exc
+            raise DataGoKrApiError(message) from exc
         except (TimeoutError, URLError) as exc:
             if attempt_index < max_retries:
                 time.sleep(
@@ -247,19 +272,15 @@ def fetch_json_payload(
                     )
                 )
                 continue
-            raise SourcePeriodUnavailable(
-                f"data.go.kr response was not valid JSON: {response_text[:300]}"
-            ) from exc
+            raise DataGoKrApiError("data.go.kr response was not valid JSON") from exc
 
         if not isinstance(payload, dict):
-            raise SourcePeriodUnavailable(
-                f"data.go.kr response JSON was not an object: {response_text[:300]}"
-            )
+            raise DataGoKrApiError("data.go.kr response JSON was not an object")
 
         validate_payload(payload)
         return payload
 
-    raise SourcePeriodUnavailable("data.go.kr request failed after retry attempts")
+    raise DataGoKrApiError("data.go.kr request failed after retry attempts")
 
 
 def make_page_params(
@@ -311,7 +332,20 @@ def fetch_local_currency_page(
 
 
 def get_match_count(payload: Mapping[str, Any]) -> int:
-    return int(payload.get("matchCount") or payload.get("totalCount") or 0)
+    # totalCount covers all months; even matchCount=0 must not fall back to it.
+    return page_integer(payload, "matchCount")
+
+
+def page_integer(payload: Mapping[str, Any], field: str, *, minimum: int = 0) -> int:
+    value = payload.get(field)
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, str))
+        or not str(value).strip().isdigit()
+        or int(value) < minimum
+    ):
+        raise LocalCurrencyIncompleteError(f"Invalid {field}: {value!r}")
+    return int(value)
 
 
 def iter_local_currency_payloads(
@@ -325,31 +359,93 @@ def iter_local_currency_payloads(
 ) -> tuple[tuple[dict[str, str], dict[str, Any]], ...]:
     validated_period = validate_period(period)
     chunks: list[tuple[dict[str, str], dict[str, Any]]] = []
+    if per_page < 1:
+        raise ValueError("per_page must be at least 1")
     page = 1
-    total_pages: int | None = None
+    total_pages = 1
+    match_count: int | None = None
+    page_size: int | None = None
+    collected_rows = 0
+    seen_pages: set[bytes] = set()
 
-    while True:
+    while page <= total_pages:
+        requested_size = page_size if page_size is not None else per_page
         LOGGER.info(
             "local currency page fetch start period=%s page=%d per_page=%d",
             validated_period,
             page,
-            per_page,
+            requested_size,
         )
-        params, payload = fetch_local_currency_page(
-            validated_period,
-            page=page,
-            per_page=per_page,
-            usage_region_code=usage_region_code,
-            timeout=timeout,
-            max_retries=max_retries,
-        )
-        chunks.append((params, payload))
+        try:
+            params, payload = fetch_local_currency_page(
+                validated_period,
+                page=page,
+                per_page=requested_size,
+                usage_region_code=usage_region_code,
+                timeout=timeout,
+                max_retries=max_retries,
+            )
+            response_page = page_integer(payload, "page", minimum=1)
+            response_size = page_integer(payload, "perPage", minimum=1)
+            current_count = page_integer(payload, "currentCount")
+            response_match = get_match_count(payload)
+            if "data" not in payload:
+                raise LocalCurrencyIncompleteError("Missing data field")
+            data_rows = normalize_data_rows(payload["data"])
+            if response_page != page:
+                raise LocalCurrencyIncompleteError(
+                    f"Expected page={page}, received page={response_page}"
+                )
+            if current_count != len(data_rows):
+                raise LocalCurrencyIncompleteError(
+                    f"currentCount={current_count}, actual rows={len(data_rows)}"
+                )
+            if match_count is None:
+                match_count, page_size = response_match, response_size
+                total_pages = max(1, (match_count + page_size - 1) // page_size)
+            elif response_match != match_count or response_size != page_size:
+                raise LocalCurrencyIncompleteError(
+                    f"Page metadata changed: matchCount={response_match} "
+                    f"(expected {match_count}), perPage={response_size} "
+                    f"(expected {page_size})"
+                )
+            expected_rows = min(page_size, match_count - collected_rows)
+            if len(data_rows) != expected_rows:
+                raise LocalCurrencyIncompleteError(
+                    f"Expected {expected_rows} rows, received {len(data_rows)}"
+                )
+            for row in data_rows:
+                if str(row.get("crtr_ym")) != validated_period:
+                    raise LocalCurrencyIncompleteError("Row is outside requested month")
+                if (
+                    usage_region_code is not None
+                    and str(row.get("usage_rgn_cd")) != usage_region_code
+                ):
+                    raise LocalCurrencyIncompleteError("Row is outside requested region")
+            fingerprint = hashlib.sha256(
+                json.dumps(
+                    data_rows, ensure_ascii=False, sort_keys=True,
+                    separators=(",", ":"),
+                ).encode()
+            ).digest()
+            if data_rows and fingerprint in seen_pages:
+                raise LocalCurrencyIncompleteError("Repeated page data")
+            seen_pages.add(fingerprint)
+        except SourcePeriodUnavailable as exc:
+            if page == 1:
+                raise
+            raise LocalCurrencyIncompleteError(
+                f"local_currency period={validated_period} page={page}: "
+                "page became unavailable after collection started"
+            ) from exc
+        except DataGoKrApiError as exc:
+            raise LocalCurrencyIncompleteError(
+                f"local_currency period={validated_period} page={page}: {exc}"
+            ) from exc
 
-        data_rows = normalize_data_rows(payload.get("data"))
-        current_count = int(payload.get("currentCount") or len(data_rows))
-        if total_pages is None:
-            match_count = get_match_count(payload)
-            total_pages = math.ceil(match_count / per_page) if match_count else 1
+        chunks.append((params, payload))
+        collected_rows += len(data_rows)
+        if page == 1:
             LOGGER.info(
                 "local currency page plan period=%s match_count=%d total_pages=%d",
                 validated_period,
@@ -364,12 +460,16 @@ def iter_local_currency_payloads(
             current_count,
         )
 
-        if page >= total_pages or current_count < per_page:
-            return tuple(chunks)
-
         page += 1
-        if request_sleep_seconds > 0:
+        if page <= total_pages and request_sleep_seconds > 0:
             time.sleep(request_sleep_seconds)
+
+    if collected_rows != match_count:
+        raise LocalCurrencyIncompleteError(
+            f"local_currency period={validated_period} collected={collected_rows}, "
+            f"matchCount={match_count}"
+        )
+    return tuple(chunks)
 
 
 def rows_to_raw_rows(
@@ -400,6 +500,7 @@ def download_local_currency(
     max_retries: int = 5,
 ) -> SourcePeriodDownload:
     validated_period = validate_period(period)
+    ensure_local_currency_period_available(validated_period)
     chunks = iter_local_currency_payloads(
         validated_period,
         per_page=per_page,

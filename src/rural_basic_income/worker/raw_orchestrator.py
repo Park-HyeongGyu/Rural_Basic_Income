@@ -150,7 +150,10 @@ def source_metadata_for(source_name: str) -> RawSourceMetadata:
 def source_period_unavailable_message(exc: BaseException) -> str | None:
     current: BaseException | None = exc
     while current is not None:
-        if isinstance(current, migration_od.MigrationOdIncompleteError):
+        if isinstance(
+            current,
+            (migration_od.MigrationOdIncompleteError, local_currency.DataGoKrApiError),
+        ):
             return None
         if isinstance(current, SourcePeriodUnavailable):
             return str(current)
