@@ -367,6 +367,99 @@ rbi clean --datasets local_currency \
   --start-period 202607 --end-period YYYYMM --rebuild --export
 ```
 
+### Housing raw collection
+
+주택 수집기는 국토교통부의 매매·전월세 8종 API를 수집합니다. 아파트 매매는
+일반자료가 아닌 상세자료(`RTMSDataSvcAptTradeDev`)를 사용합니다. 기존
+`DATA_GO_KR_API_KEY`를 사용하며 각 API의 활용 승인이 필요합니다.
+
+| 주택 유형 | 매매 API | 전월세 API |
+|---|---|---|
+| 단독·다가구 | [RTMSDataSvcSHTrade](https://www.data.go.kr/data/15126465/openapi.do) | [RTMSDataSvcSHRent](https://www.data.go.kr/data/15126472/openapi.do) |
+| 아파트 | [RTMSDataSvcAptTradeDev](https://www.data.go.kr/data/15126468/openapi.do) | [RTMSDataSvcAptRent](https://www.data.go.kr/data/15126474/openapi.do) |
+| 연립·다세대 | [RTMSDataSvcRHTrade2](https://www.data.go.kr/data/15126467/openapi.do) | [RTMSDataSvcRHRent](https://www.data.go.kr/data/15126473/openapi.do) |
+| 오피스텔 | [RTMSDataSvcOffiTrade](https://www.data.go.kr/data/15126464/openapi.do) | [RTMSDataSvcOffiRent](https://www.data.go.kr/data/15126475/openapi.do) |
+
+지원 기간은 `202401`부터입니다. **N월 계약 자료는 N+1월 5일 00:00 KST부터**
+수집하며 `--force-raw`에도 같은 기준을 적용합니다. 이후 추가 신고·계약해제·정정은
+자동 재수집하지 않고 명시적 `--force-raw`로 반영합니다. 이 날짜는 프로젝트의
+수집 정책이며 제공기관의 자료 확정일을 뜻하지 않습니다.
+
+`housing_lawd_codes.csv`는 2026-12-10에 검증한 전국 16개 시도·256개 요청 지역
+목록입니다. 행안부 공식 법정동 코드의 현존 말단 시군구와 국토부 실거래가
+공개시스템의 목록을 대조했습니다. 일반구가 있는 상위 시는 중복 요청하지 않습니다.
+실제 응답에서 **과거 계약월도 현재 지역코드로 조회**되는 것을 확인했으므로,
+계약월이나 코드 생성일로 옛 코드를 선택하지 않습니다. 강원·전북·전남광주·인천·
+부천·화성 개편 지역을 포함합니다. 수집이 필요한 실행마다 공식 코드 목록을 한 번
+검사하고, 지역 추가·폐지로 요청 범위가 달라졌으면 오류를 내어 검토를 요구합니다.
+
+각 API를 별도 source로 관리하며 raw table은 다음과 같습니다. `--sources housing`은
+8종 전체를 선택하는 묶음이고, 개별 source 이름도 지정할 수 있습니다.
+
+```text
+raw.housing_single_house_sale
+raw.housing_single_house_rent
+raw.housing_apartment_sale
+raw.housing_apartment_rent
+raw.housing_row_house_sale
+raw.housing_row_house_rent
+raw.housing_officetel_sale
+raw.housing_officetel_rent
+```
+
+원본 필드명과 값을 text로 보존하며 새 scalar field도 raw column에 추가합니다.
+해제 거래, 빈 값, 공백, 동일한 내용의 계약 행을 제거하지 않습니다. 원본에 없는
+field는 SQL NULL, 존재하는 빈 태그는 빈 문자열로 저장합니다. 요청 월·지역·페이지·
+페이지 내 행 위치·원문 chunk·코드 목록 hash·수집 시각을 함께 기록합니다.
+주택 clean table과 웹·분석 연결은 아직 없습니다.
+
+XML 본문은 재직렬화하지 않고 `raw_json.payloads.response_body`의 bytea에
+그대로 보관합니다. `response_content_type`에는 응답 형식을,
+`response_payload`에는 페이지 검증 정보와 본문 SHA-256을 기록합니다. 첫 chunk에는
+전체 요청 코드 목록도 보존합니다. 정상 0건 지역의 응답도 남기며 인증키는 저장하지
+않습니다. 기존 JSON source는 기존 저장 형식을 유지합니다.
+
+전국 모든 지역·페이지를 받은 후 API별 source × month transaction에서 XML·raw·
+성공 상태를 함께 반영합니다. 지역별 수집 건수는 `totalCount`와 일치해야 합니다.
+페이지 번호·크기·총건수 변경, 지역·월 불일치, HTTP/XML/API 오류는 실패로 처리하고
+기존 실패 알림 경로로 전달합니다. 전국 0건인 월은 미공개로 남겨 재시도하며,
+실패하거나 미공개인 force refresh는 기존 성공 자료를 보존합니다.
+
+주택 8종은 기본 `rbi update --latest`에 포함되어 기존 `rbi-update.timer`에서
+자동 수집됩니다. **새 이미지의 첫 정기 실행은 누락된 과거 주택 월도 수집**하므로,
+서버 최초 검증·수집 동안에는 기존 타이머를 잠시 중지하고 수동 실행합니다.
+전국 한 달의 건수·소요 시간·메모리·용량을 먼저 확인합니다.
+
+```bash
+podman exec rbi-web rbi update --sources housing --raw-only \
+  --start-period 202401 --end-period 202401 --export
+
+# YYYYMM: 수집 상한 월. 이미 성공한 API × month는 생략합니다.
+podman exec rbi-web rbi update --sources housing --raw-only \
+  --start-period 202401 --end-period YYYYMM --export
+
+podman exec rbi-web rbi status --sources housing
+```
+
+`--raw-only`는 clean SQL을 실행하지 않으며 `--datasets`와 함께 사용할 수 없습니다.
+일반 타이머 명령은 기존 자료의 clean을 계속 실행하고 주택은 raw까지만 저장합니다.
+`--export`와 `rbi export`는 8개 raw table도 streaming CSV로 내보냅니다.
+예를 들어 `raw_housing_apartment_sale.csv`가 생성됩니다. XML 원문은 CSV 대상이
+아니며 DTA 자동 생성도 추가하지 않습니다.
+
+중단 후 같은 수집 명령을 재실행하면 성공한 월은 생략하고 미완료 월을 다시 받습니다.
+과거 정정을 반영할 때는 대상 source·기간을 지정해 강제 재수집합니다.
+
+```bash
+podman exec rbi-web rbi update --sources housing --raw-only \
+  --start-period 202607 --end-period YYYYMM --force-raw --export
+```
+
+기존 2026년 7월 이후 자료 복구를 먼저 수행할 때는 `--sources`에
+`household,population,mover,electricity,local_currency,migration_od`를 지정해
+기존 6종을 재수집하고, 결과를 확인한 뒤 해당 기간의 `clean --rebuild`를 실행합니다.
+주택 최초 수집이 확인되면 원래 활성화한 `rbi-update.timer`를 재개합니다.
+
 ### Migration OD
 
 `migration_od`는 행정안전부 `지역별 인구이동 현황` API source입니다.

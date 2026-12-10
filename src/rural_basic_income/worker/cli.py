@@ -266,6 +266,7 @@ def run_update(
     sources: Sequence[str] | None = None,
     datasets: Sequence[str] | None = None,
     force_raw: bool = False,
+    raw_only: bool = False,
     engine: Engine | None = None,
     raw_runner: RawRangeRunner = raw_orchestrator.refresh_raw_range,
     clean_runner: CleanRunner = clean_orchestrator.run_clean_datasets,
@@ -276,6 +277,8 @@ def run_update(
     output: TextIO = sys.stdout,
     lock_update: bool = True,
 ) -> WorkerUpdateResult:
+    if raw_only and datasets is not None:
+        raise WorkerCliError("--raw-only cannot be combined with --datasets")
     db_engine = engine or get_engine()
 
     def locked_update() -> WorkerUpdateResult:
@@ -301,11 +304,12 @@ def run_update(
         )
         print_raw_results(raw_results, output=output)
 
-        clean_results = clean_runner(
-            datasets,
-            engine=db_engine,
-        )
-        print_clean_results(clean_results, output=output)
+        if raw_only:
+            clean_results = ()
+            print("clean: skipped (--raw-only)", file=output)
+        else:
+            clean_results = clean_runner(datasets, engine=db_engine)
+            print_clean_results(clean_results, output=output)
         export_result = None
         if export_requested:
             if should_run_export(
@@ -346,6 +350,7 @@ def run_update_latest(
     fallback_start_period: str | None = None,
     end_period: str | None = None,
     force_raw: bool = False,
+    raw_only: bool = False,
     engine: Engine | None = None,
     raw_latest_runner: RawLatestRunner = raw_orchestrator.refresh_raw_latest,
     clean_runner: CleanRunner = clean_orchestrator.run_clean_datasets,
@@ -356,6 +361,8 @@ def run_update_latest(
     output: TextIO = sys.stdout,
     lock_update: bool = True,
 ) -> WorkerUpdateResult:
+    if raw_only and datasets is not None:
+        raise WorkerCliError("--raw-only cannot be combined with --datasets")
     db_engine = engine or get_engine()
 
     def locked_update() -> WorkerUpdateResult:
@@ -384,11 +391,12 @@ def run_update_latest(
         )
         print_raw_results(raw_results, output=output)
 
-        clean_results = clean_runner(
-            datasets,
-            engine=db_engine,
-        )
-        print_clean_results(clean_results, output=output)
+        if raw_only:
+            clean_results = ()
+            print("clean: skipped (--raw-only)", file=output)
+        else:
+            clean_results = clean_runner(datasets, engine=db_engine)
+            print_clean_results(clean_results, output=output)
         export_result = None
         if export_requested:
             if should_run_export(
@@ -545,7 +553,7 @@ def run_status(
     output: TextIO = sys.stdout,
 ) -> WorkerStatusResult:
     db_engine = engine or get_engine()
-    resolved_sources = tuple(sources or raw_orchestrator.DEFAULT_RAW_SOURCES)
+    resolved_sources = raw_orchestrator.resolve_sources(sources)
     with db_engine.connect() as connection:
         statuses = tuple(
             (
@@ -573,7 +581,12 @@ def run_status(
 
 def run_update_command(args: argparse.Namespace) -> int:
     sources = split_option_values(args.sources)
+    if sources is not None:
+        sources = raw_orchestrator.resolve_sources(sources)
     datasets = split_option_values(args.datasets)
+    if args.raw_only and datasets is not None:
+        raise WorkerCliError("--raw-only cannot be combined with --datasets")
+    raw_options = {"raw_only": True} if args.raw_only else {}
     if args.latest:
         run_update_latest(
             sources=sources,
@@ -584,6 +597,7 @@ def run_update_command(args: argparse.Namespace) -> int:
             export_requested=args.export,
             export_csv_dir=args.export_csv_dir,
             export_dta_dir=args.export_dta_dir,
+            **raw_options,
         )
     else:
         if not args.start_period or not args.end_period:
@@ -599,6 +613,7 @@ def run_update_command(args: argparse.Namespace) -> int:
             export_requested=args.export,
             export_csv_dir=args.export_csv_dir,
             export_dta_dir=args.export_dta_dir,
+            **raw_options,
         )
     return 0
 
@@ -657,6 +672,7 @@ def add_common_source_dataset_options(update_parser: argparse.ArgumentParser) ->
         metavar="SOURCE[,SOURCE...]",
         help=(
             "raw sources to refresh; may be comma-separated or repeated. "
+            "Use housing to select all eight housing sources. "
             f"Default: {format_available(raw_orchestrator.DEFAULT_RAW_SOURCES)}"
         ),
     )
@@ -707,6 +723,11 @@ def build_parser(prog: str = "rbi") -> argparse.ArgumentParser:
         ),
     )
     add_common_source_dataset_options(update_parser)
+    update_parser.add_argument(
+        "--raw-only",
+        action="store_true",
+        help="download raw data without running clean SQL; may be combined with --export",
+    )
     update_parser.add_argument(
         "--force-raw",
         action="store_true",

@@ -23,6 +23,7 @@ from rural_basic_income.worker import raw_writer
 from rural_basic_income.worker.sources import (
     electricity,
     household,
+    housing,
     local_currency,
     migration_od,
     mover,
@@ -48,6 +49,7 @@ DEFAULT_RAW_SOURCES = (
     "electricity",
     "local_currency",
     "migration_od",
+    *housing.SOURCE_NAMES,
 )
 DEFAULT_LATEST_START_PERIOD = "202401"
 
@@ -134,6 +136,37 @@ SOURCE_METADATA: dict[str, RawSourceMetadata] = {
         source_table_id=migration_od.SOURCE_TABLE_ID,
     ),
 }
+SOURCE_METADATA.update({
+    name: RawSourceMetadata(name, spec.source_name_kor, spec.service)
+    for name, spec in housing.SPECS.items()
+})
+
+
+def resolve_sources(sources: Sequence[str] | None = None) -> tuple[str, ...]:
+    """Expand the housing convenience group; statuses remain per API."""
+    expanded = []
+    for source in sources or DEFAULT_RAW_SOURCES:
+        for name in housing.SOURCE_NAMES if source == "housing" else (source,):
+            if name not in expanded:
+                expanded.append(name)
+    return tuple(expanded)
+
+
+def with_housing_catalog_guard(
+    sources: Sequence[str],
+    source_options: Mapping[str, Mapping[str, Any]] | None,
+) -> Mapping[str, Mapping[str, Any]] | None:
+    if not any(name in housing.SPECS for name in sources):
+        return source_options
+    options = {name: dict(values) for name, values in (source_options or {}).items()}
+    guard = next((options[name]["catalog_guard"] for name in sources
+                  if "catalog_guard" in options.get(name, {})), None)
+    if guard is None:
+        guard = housing.HousingCatalogGuard()
+    for name in sources:
+        if name in housing.SPECS:
+            options.setdefault(name, {}).setdefault("catalog_guard", guard)
+    return options
 
 
 def source_metadata_for(source_name: str) -> RawSourceMetadata:
@@ -152,7 +185,8 @@ def source_period_unavailable_message(exc: BaseException) -> str | None:
     while current is not None:
         if isinstance(
             current,
-            (migration_od.MigrationOdIncompleteError, local_currency.DataGoKrApiError),
+            (migration_od.MigrationOdIncompleteError, local_currency.DataGoKrApiError,
+             housing.HousingApiError),
         ):
             return None
         if isinstance(current, SourcePeriodUnavailable):
@@ -362,17 +396,23 @@ def _refresh_source_period(
         )
 
     if (
-        source_name == migration_od.SOURCE_NAME
+        (source_name == migration_od.SOURCE_NAME or source_name in housing.SPECS)
         and downloaders is None
         and writer is raw_writer.write_source_period_download
     ):
         try:
-            write_result = migration_od.write_migration_od_source_period(
-                validated_period,
-                engine=db_engine,
-                force=force,
-                **dict(source_options or {}),
-            )
+            if source_name in housing.SPECS:
+                write_result = housing.write_housing_source_period(
+                    source_name, validated_period, engine=db_engine, force=force,
+                    **dict(source_options or {}),
+                )
+            else:
+                write_result = migration_od.write_migration_od_source_period(
+                    validated_period,
+                    engine=db_engine,
+                    force=force,
+                    **dict(source_options or {}),
+                )
         except Exception as exc:
             unavailable_message = source_period_unavailable_message(exc)
             if allow_unavailable and unavailable_message:
@@ -564,7 +604,8 @@ def refresh_raw_period(
 ) -> tuple[RawRefreshResult, ...]:
     validated_period = validate_period(period)
     db_engine = engine or get_engine()
-    resolved_sources = tuple(sources or DEFAULT_RAW_SOURCES)
+    resolved_sources = resolve_sources(sources)
+    source_options = with_housing_catalog_guard(resolved_sources, source_options)
     results: list[RawRefreshResult] = []
 
     LOGGER.info(
@@ -609,6 +650,8 @@ def refresh_raw_range(
     continue_on_unavailable: bool = True,
 ) -> tuple[RawRefreshResult, ...]:
     db_engine = engine or get_engine()
+    sources = resolve_sources(sources)
+    source_options = with_housing_catalog_guard(sources, source_options)
     results: list[RawRefreshResult] = []
     validated_end_period = validate_period(end_period)
     LOGGER.info(
@@ -654,7 +697,8 @@ def refresh_raw_latest(
     continue_on_unavailable: bool = True,
 ) -> tuple[RawRefreshResult, ...]:
     db_engine = engine or get_engine()
-    resolved_sources = tuple(sources or DEFAULT_RAW_SOURCES)
+    resolved_sources = resolve_sources(sources)
+    source_options = with_housing_catalog_guard(resolved_sources, source_options)
     validated_end_period = validate_period(end_period or current_month_period())
     validated_fallback = validate_period(
         fallback_start_period or default_latest_start_period()

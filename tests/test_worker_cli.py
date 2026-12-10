@@ -777,6 +777,46 @@ def test_update_command_requires_periods_without_latest() -> None:
     assert exc_info.value.code == 2
 
 
+@pytest.mark.parametrize("latest", [False, True])
+def test_raw_only_skips_clean_and_still_exports(latest):
+    calls = []
+    raw_result = (raw_orchestrator.RawRefreshResult(
+        "housing_apartment_sale", "202401", "downloaded_written", 2,
+    ),)
+    def raw(*args, **kwargs):
+        calls.append("raw")
+        return raw_result
+    def clean(*args, **kwargs):
+        raise AssertionError("raw-only must not run clean")
+    def export(**kwargs):
+        calls.append("export")
+        return make_export_result()
+    kwargs = dict(engine=object(), raw_only=True, clean_runner=clean,
+                  export_requested=True, export_runner=export,
+                  output=io.StringIO(), lock_update=False)
+    if latest:
+        result = cli.run_update_latest(raw_latest_runner=raw, **kwargs)
+    else:
+        result = cli.run_update(start_period="202401", end_period="202401", raw_runner=raw, **kwargs)
+    assert result.raw_results == raw_result and result.clean_results == ()
+    assert calls == ["raw", "export"]
+
+
+def test_update_housing_group_and_raw_only_cli(monkeypatch):
+    from rural_basic_income.worker.sources import housing
+    calls = []
+    monkeypatch.setattr(cli, "run_update_latest", lambda **kwargs: calls.append(kwargs))
+    assert cli.main(("update", "--latest", "--sources", "housing", "--raw-only", "--export")) == 0
+    assert calls[0]["sources"] == housing.SOURCE_NAMES
+    assert calls[0]["raw_only"] and calls[0]["export_requested"]
+
+
+def test_raw_only_rejects_clean_selection_before_database(monkeypatch):
+    monkeypatch.setattr(cli, "get_engine", lambda: pytest.fail("no database"))
+    with pytest.raises(cli.WorkerCliError, match="cannot be combined"):
+        cli.run_update_latest(raw_only=True, datasets=("population",))
+
+
 def test_main_sends_success_notification_for_update(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

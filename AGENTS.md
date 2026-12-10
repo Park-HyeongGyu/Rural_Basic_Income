@@ -53,6 +53,29 @@ and no new analysis estimator.
 
 ## Data Rules
 
+### Housing raw collection
+
+- Housing adds eight automatic sources named `housing_{single_house,apartment,row_house,officetel}_{sale,rent}`.
+- `--sources housing` expands to all eight; statuses remain separate per API.
+- Housing is raw-only. Do not add housing clean, dashboard, or analysis tables yet.
+- Use apartment trade detail (`RTMSDataSvcAptTradeDev`), not the ordinary trade API.
+- Collect from 202401; month N becomes eligible on day 5 of N+1 at 00:00 KST,
+  including forced refreshes. Successful historical months require manual force refresh.
+- Current housing LAWD query codes also retrieve historical contracts. Do not
+  choose housing codes using contract-month validity rules from migration OD.
+- The verified request profile has 256 leaf scopes as of 2026-12-10. Check the
+  official catalog once per active update invocation; changed scope sets must fail visibly.
+- Preserve exact XML bytes under `raw_json.payloads.response_body`, with content
+  type, checksum, request/page metadata and the query profile. Never store serviceKey.
+- Preserve all scalar fields, cancellation rows, whitespace and identical contracts.
+  Use page/row provenance for uniqueness, not a guessed contract identifier or row hash.
+- Finish all scope/page fetches before the source-month publication transaction.
+  XML, raw rows and success status commit together. Failed force preserves old success.
+- `rbi update --raw-only` skips clean, supports export, and conflicts with --datasets.
+- Housing raw tables participate in the existing CSV exporter and host timer.
+
+### Shared data rules
+
 - Do not commit secrets, `.env`, PostgreSQL data, raw data files, exports, logs,
   API keys, or image tar files.
 - Do not add Alembic or a migration framework unless the user explicitly asks.

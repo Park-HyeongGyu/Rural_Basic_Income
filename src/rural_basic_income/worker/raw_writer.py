@@ -382,7 +382,10 @@ def insert_raw_rows(
 def mark_source_period_success(
     connection: Connection,
     download: SourcePeriodDownload,
+    *,
+    row_count: int | None = None,
 ) -> None:
+    """Allow disk-spooled sources to supply a count without retaining all rows."""
     connection.execute(
         text(
             """
@@ -420,7 +423,7 @@ def mark_source_period_success(
             "source_table_id": download.source_table_id,
             "period": download.period,
             "status": DOWNLOAD_STATUS_OK,
-            "row_count": download.raw_row_count,
+            "row_count": download.raw_row_count if row_count is None else row_count,
         },
     )
 

@@ -24,8 +24,9 @@ class TemporaryConnection:
         value = str(statement)
         if re.match(r"\s*CREATE\s+SCHEMA\b", value, re.I):
             return "SELECT 1"
-        value = re.sub(r"\b(?:raw_json|raw|clean|metadata)\.", "pg_temp.", value)
-        assert not re.search(r"\b(?:raw_json|raw|clean|metadata|saved|board)\.", value)
+        value = re.sub(r'\b(?:raw_json|raw|clean|metadata)\.|"(?:raw_json|raw|clean|metadata)"\.',
+                       "pg_temp.", value)
+        assert not re.search(r'\b(?:raw_json|raw|clean|metadata|saved|board)\.|"(?:raw_json|raw|clean|metadata|saved|board)"\.', value)
         return value
 
     def parameters(self, parameters):
@@ -50,7 +51,9 @@ class TemporaryConnection:
         return self.connection.exec_driver_sql(self.rewrite(statement))
 
     def execution_options(self, **kwargs):
-        assert kwargs == {"isolation_level": "AUTOCOMMIT"}
+        assert kwargs in ({"isolation_level": "AUTOCOMMIT"}, {"stream_results": True})
+        if kwargs == {"stream_results": True}:
+            self.connection.execution_options(**kwargs)
         return self
 
     def rows(self, table, *, where="TRUE"):
