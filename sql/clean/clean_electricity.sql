@@ -24,6 +24,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS clean_electricity_key
 
 -- Existing clean dates are immutable in normal runs. If cleaning rules change,
 -- rebuild the affected clean tables explicitly before rerunning this SQL.
+-- An empty selector preserves standalone SQL behavior. The worker sets target months.
+CREATE TEMP TABLE IF NOT EXISTS clean_requested_dates (
+    date integer PRIMARY KEY
+) ON COMMIT PRESERVE ROWS;
+
 CREATE TEMP TABLE clean_electricity_integrated_region_guard (
     date integer NOT NULL,
     raw_region text NOT NULL,
@@ -67,11 +72,17 @@ integrated_region_by_name AS (
 missing_dates AS (
     SELECT DISTINCT (btrim(raw_el.year) || lpad(btrim(raw_el.month), 2, '0'))::integer AS date
     FROM raw.electricity AS raw_el
-    WHERE NOT EXISTS (
-        SELECT 1
-        FROM clean.clean_electricity AS existing
-        WHERE existing.date = (btrim(raw_el.year) || lpad(btrim(raw_el.month), 2, '0'))::integer
+    WHERE (
+        NOT EXISTS (SELECT 1 FROM clean_requested_dates)
+        OR (btrim(raw_el.year) || lpad(btrim(raw_el.month), 2, '0'))::integer IN (SELECT date FROM clean_requested_dates)
     )
+      AND (
+        NOT EXISTS (
+            SELECT 1
+            FROM clean.clean_electricity AS existing
+            WHERE existing.date = (btrim(raw_el.year) || lpad(btrim(raw_el.month), 2, '0'))::integer
+        )
+      )
 ),
 prepared AS (
     SELECT

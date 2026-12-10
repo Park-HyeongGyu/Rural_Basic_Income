@@ -58,29 +58,40 @@ CREATE UNIQUE INDEX IF NOT EXISTS clean_local_currency_key
 
 -- Existing clean dates are immutable in normal runs. If cleaning rules change,
 -- rebuild the affected clean tables explicitly before rerunning this SQL.
+-- An empty selector preserves standalone SQL behavior. The worker sets target months.
+CREATE TEMP TABLE IF NOT EXISTS clean_requested_dates (
+    date integer PRIMARY KEY
+) ON COMMIT PRESERVE ROWS;
+
 CREATE TEMP TABLE clean_local_currency_missing_dates ON COMMIT DROP AS
 SELECT DISTINCT raw_lc.crtr_ym::integer AS date
 FROM raw.local_currency AS raw_lc
-WHERE NOT EXISTS (
-    SELECT 1
-    FROM clean.clean_local_currency_sex_age AS existing
-    WHERE existing.date = raw_lc.crtr_ym::integer
+WHERE (
+    NOT EXISTS (SELECT 1 FROM clean_requested_dates)
+    OR raw_lc.crtr_ym::integer IN (SELECT date FROM clean_requested_dates)
 )
-   OR NOT EXISTS (
-    SELECT 1
-    FROM clean.clean_local_currency_age AS existing
-    WHERE existing.date = raw_lc.crtr_ym::integer
-)
-   OR NOT EXISTS (
-    SELECT 1
-    FROM clean.clean_local_currency_sex AS existing
-    WHERE existing.date = raw_lc.crtr_ym::integer
-)
-   OR NOT EXISTS (
-    SELECT 1
-    FROM clean.clean_local_currency AS existing
-    WHERE existing.date = raw_lc.crtr_ym::integer
-);
+  AND (
+    NOT EXISTS (
+        SELECT 1
+        FROM clean.clean_local_currency_sex_age AS existing
+        WHERE existing.date = raw_lc.crtr_ym::integer
+    )
+       OR NOT EXISTS (
+        SELECT 1
+        FROM clean.clean_local_currency_age AS existing
+        WHERE existing.date = raw_lc.crtr_ym::integer
+    )
+       OR NOT EXISTS (
+        SELECT 1
+        FROM clean.clean_local_currency_sex AS existing
+        WHERE existing.date = raw_lc.crtr_ym::integer
+    )
+       OR NOT EXISTS (
+        SELECT 1
+        FROM clean.clean_local_currency AS existing
+        WHERE existing.date = raw_lc.crtr_ym::integer
+    )
+  );
 
 CREATE TEMP TABLE local_currency_unmapped_usage_rgn_cd ON COMMIT DROP AS
 SELECT raw_codes.usage_rgn_cd

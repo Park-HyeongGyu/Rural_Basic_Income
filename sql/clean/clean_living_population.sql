@@ -44,19 +44,30 @@ CREATE UNIQUE INDEX IF NOT EXISTS clean_living_population_age_key
         age
     );
 
+-- An empty selector preserves standalone SQL behavior. The worker sets target months.
+CREATE TEMP TABLE IF NOT EXISTS clean_requested_dates (
+    date integer PRIMARY KEY
+) ON COMMIT PRESERVE ROWS;
+
 CREATE TEMP TABLE clean_living_population_missing_dates ON COMMIT DROP AS
 SELECT DISTINCT raw_lp.period::integer AS date
 FROM raw.living_population AS raw_lp
-WHERE NOT EXISTS (
-    SELECT 1
-    FROM clean.clean_living_population AS existing
-    WHERE existing.date = raw_lp.period::integer
+WHERE (
+    NOT EXISTS (SELECT 1 FROM clean_requested_dates)
+    OR raw_lp.period::integer IN (SELECT date FROM clean_requested_dates)
 )
-   OR NOT EXISTS (
-    SELECT 1
-    FROM clean.clean_living_population_age AS existing
-    WHERE existing.date = raw_lp.period::integer
-);
+  AND (
+    NOT EXISTS (
+        SELECT 1
+        FROM clean.clean_living_population AS existing
+        WHERE existing.date = raw_lp.period::integer
+    )
+       OR NOT EXISTS (
+        SELECT 1
+        FROM clean.clean_living_population_age AS existing
+        WHERE existing.date = raw_lp.period::integer
+    )
+  );
 
 CREATE TEMP TABLE living_population_prepared ON COMMIT DROP AS
 WITH

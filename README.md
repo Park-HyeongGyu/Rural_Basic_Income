@@ -294,6 +294,13 @@ replace the shared CSV files:
   --export
 ```
 
+An explicit clean rebuild only writes months inside its requested range, even
+when raw data exists for other months whose clean rows are missing. A month
+without raw data is preserved. Each dataset SQL file commits its clean changes
+and revision together; a failure rolls back that dataset's changes. OD uses one
+transaction for all eight detail tables per month. Earlier successful datasets
+or OD months remain committed if a later one fails.
+
 Export the current `raw` and `clean` schemas to CSV without downloading or
 rebuilding data:
 
@@ -614,6 +621,20 @@ The KEPCO and local-currency live raw-export tests are skipped by default.
 They require API keys and explicit `RUN_ELECTRICITY_RAW_EXPORT_TEST=1` or
 `RUN_LOCAL_CURRENCY_RAW_EXPORT_TEST=1`, respectively, and write their CSV output
 under ignored `data/temp/`.
+
+PostgreSQL recovery integration tests are opt-in. They redirect research writes
+to session-local `pg_temp` tables and use the real raw writer, clean CLI runner,
+SQL files, transactions, and revision functions. The optional Redis test uses
+unique keys with a short TTL and removes only its own keys:
+
+```bash
+RBI_TEST_POSTGRES_DSN=postgresql://USER:PASSWORD@HOST:PORT/DATABASE \
+RBI_TEST_REDIS_URL=redis://127.0.0.1:6379/0 \
+  .venv/bin/python -m pytest -q tests/recovery tests/test_worker_clean_region_sql.py
+```
+
+Keep actual credentials outside tracked files. `tests/test_worker_clean_region_sql.py`
+uses the same PostgreSQL opt-in variable and also writes only temporary tables.
 
 ## Container Image
 

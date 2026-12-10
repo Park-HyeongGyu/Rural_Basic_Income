@@ -76,6 +76,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS clean_mover_key
 
 -- Existing clean dates are immutable in normal runs. If cleaning rules change,
 -- rebuild the affected clean tables explicitly before rerunning this SQL.
+-- An empty selector preserves standalone SQL behavior. The worker sets target months.
+CREATE TEMP TABLE IF NOT EXISTS clean_requested_dates (
+    date integer PRIMARY KEY
+) ON COMMIT PRESERVE ROWS;
+
 CREATE TEMP TABLE clean_mover_integrated_region_guard (
     date integer NOT NULL,
     raw_region text NOT NULL,
@@ -105,26 +110,32 @@ integrated_region_by_name AS (
 missing_dates AS (
     SELECT DISTINCT raw_mv."시점"::integer AS date
     FROM raw.mover AS raw_mv
-    WHERE NOT EXISTS (
-        SELECT 1
-        FROM clean.clean_mover_sex_age AS existing
-        WHERE existing.date = raw_mv."시점"::integer
+    WHERE (
+        NOT EXISTS (SELECT 1 FROM clean_requested_dates)
+        OR raw_mv."시점"::integer IN (SELECT date FROM clean_requested_dates)
     )
-       OR NOT EXISTS (
-        SELECT 1
-        FROM clean.clean_mover_age AS existing
-        WHERE existing.date = raw_mv."시점"::integer
-    )
-       OR NOT EXISTS (
-        SELECT 1
-        FROM clean.clean_mover_sex AS existing
-        WHERE existing.date = raw_mv."시점"::integer
-    )
-       OR NOT EXISTS (
-        SELECT 1
-        FROM clean.clean_mover AS existing
-        WHERE existing.date = raw_mv."시점"::integer
-    )
+      AND (
+        NOT EXISTS (
+            SELECT 1
+            FROM clean.clean_mover_sex_age AS existing
+            WHERE existing.date = raw_mv."시점"::integer
+        )
+           OR NOT EXISTS (
+            SELECT 1
+            FROM clean.clean_mover_age AS existing
+            WHERE existing.date = raw_mv."시점"::integer
+        )
+           OR NOT EXISTS (
+            SELECT 1
+            FROM clean.clean_mover_sex AS existing
+            WHERE existing.date = raw_mv."시점"::integer
+        )
+           OR NOT EXISTS (
+            SELECT 1
+            FROM clean.clean_mover AS existing
+            WHERE existing.date = raw_mv."시점"::integer
+        )
+      )
 ),
 prepared AS (
     SELECT

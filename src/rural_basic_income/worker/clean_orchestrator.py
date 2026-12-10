@@ -824,6 +824,25 @@ def clean_dataset_target_periods(
     return clean_dataset_missing_periods(connection, spec)
 
 
+def set_standard_clean_requested_periods(
+    connection: Connection,
+    periods: Sequence[str],
+) -> None:
+    connection.exec_driver_sql(
+        """
+        CREATE TEMP TABLE IF NOT EXISTS clean_requested_dates (
+            date integer PRIMARY KEY
+        ) ON COMMIT PRESERVE ROWS
+        """
+    )
+    connection.exec_driver_sql("TRUNCATE clean_requested_dates")
+    if periods:
+        connection.execute(
+            text("INSERT INTO clean_requested_dates (date) VALUES (:date)"),
+            [{"date": int(period)} for period in periods],
+        )
+
+
 def run_standard_clean_dataset(
     connection: Connection,
     spec: CleanDatasetSpec,
@@ -865,6 +884,9 @@ def run_standard_clean_dataset(
         "%s clean target periods=%s",
         spec.dataset_name,
         target_periods,
+    )
+    set_standard_clean_requested_periods(
+        connection, target_periods if rebuild_periods else (),
     )
     return run_sql_file(
         connection,

@@ -46,14 +46,23 @@ CREATE INDEX IF NOT EXISTS clean_inflow_date_from_region_idx
 CREATE INDEX IF NOT EXISTS clean_outflow_date_to_region_idx
     ON clean.clean_outflow (date, to_sido, to_sigungu);
 
+-- An empty selector preserves standalone SQL behavior. The worker sets target months.
+CREATE TEMP TABLE IF NOT EXISTS clean_requested_dates (
+    date integer PRIMARY KEY
+) ON COMMIT PRESERVE ROWS;
+
 CREATE TEMP TABLE migration_web_source_date_mismatch ON COMMIT DROP AS
 WITH inflow_dates AS (
     SELECT DISTINCT date
     FROM clean.clean_inflow
+    WHERE NOT EXISTS (SELECT 1 FROM clean_requested_dates)
+       OR date IN (SELECT date FROM clean_requested_dates)
 ),
 outflow_dates AS (
     SELECT DISTINCT date
     FROM clean.clean_outflow
+    WHERE NOT EXISTS (SELECT 1 FROM clean_requested_dates)
+       OR date IN (SELECT date FROM clean_requested_dates)
 )
 SELECT
     'inflow_without_outflow' AS mismatch_type,
@@ -96,16 +105,22 @@ WITH source_dates AS (
 )
 SELECT source_dates.date
 FROM source_dates
-WHERE NOT EXISTS (
-    SELECT 1
-    FROM clean.clean_inflow_web AS existing
-    WHERE existing.date = source_dates.date
+WHERE (
+    NOT EXISTS (SELECT 1 FROM clean_requested_dates)
+    OR source_dates.date IN (SELECT date FROM clean_requested_dates)
 )
-OR NOT EXISTS (
-    SELECT 1
-    FROM clean.clean_outflow_web AS existing
-    WHERE existing.date = source_dates.date
-)
+  AND (
+    NOT EXISTS (
+        SELECT 1
+        FROM clean.clean_inflow_web AS existing
+        WHERE existing.date = source_dates.date
+    )
+    OR NOT EXISTS (
+        SELECT 1
+        FROM clean.clean_outflow_web AS existing
+        WHERE existing.date = source_dates.date
+    )
+  )
 ORDER BY source_dates.date;
 
 DELETE FROM clean.clean_inflow_web

@@ -66,6 +66,7 @@ def pg_connection():
     dsn = os.environ.get("RBI_TEST_POSTGRES_DSN")
     if not dsn:
         pytest.skip("Set RBI_TEST_POSTGRES_DSN to run PostgreSQL cleaning SQL tests")
+    dsn = dsn.replace("postgresql+psycopg://", "postgresql://", 1)
     with psycopg.connect(dsn, autocommit=True, connect_timeout=5) as connection:
         connection.execute("SET statement_timeout = '30s'")
         connection.execute("SET search_path TO pg_temp")
