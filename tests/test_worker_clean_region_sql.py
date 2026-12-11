@@ -9,6 +9,7 @@ from __future__ import annotations
 import csv
 import os
 import re
+from collections import defaultdict
 from pathlib import Path
 
 import psycopg
@@ -417,3 +418,102 @@ def test_unknown_local_currency_code_rolls_back_clean(pg_connection):
     assert caught.value.diag.constraint_name == "no_unmapped_local_currency_usage_rgn_cd"
     connection.rollback()
     assert local_currency_rows(connection) == before
+
+
+# Explicit old/new pairs also catch reforms that change the district suffix.
+LOCAL_CURRENCY_REFORM_CODES = (
+    ("12110", "46110", "전남", "목포시"),
+    ("12130", "46130", "전남", "여수시"),
+    ("12150", "46150", "전남", "순천시"),
+    ("12170", "46170", "전남", "나주시"),
+    ("12190", "46230", "전남", "광양시"),
+    ("12210", "29110", "광주", "동구"),
+    ("12240", "29140", "광주", "서구"),
+    ("12270", "29155", "광주", "남구"),
+    ("12300", "29170", "광주", "북구"),
+    ("12330", "29200", "광주", "광산구"),
+    ("12710", "46710", "전남", "담양군"),
+    ("12720", "46720", "전남", "곡성군"),
+    ("12730", "46730", "전남", "구례군"),
+    ("12740", "46770", "전남", "고흥군"),
+    ("12750", "46780", "전남", "보성군"),
+    ("12760", "46790", "전남", "화순군"),
+    ("12770", "46800", "전남", "장흥군"),
+    ("12780", "46810", "전남", "강진군"),
+    ("12790", "46820", "전남", "해남군"),
+    ("12800", "46830", "전남", "영암군"),
+    ("12810", "46840", "전남", "무안군"),
+    ("12820", "46860", "전남", "함평군"),
+    ("12830", "46870", "전남", "영광군"),
+    ("12840", "46880", "전남", "장성군"),
+    ("12850", "46890", "전남", "완도군"),
+    ("12860", "46900", "전남", "진도군"),
+    ("12870", "46910", "전남", "신안군"),
+    ("28125", "28140", "인천", "동구"),
+    ("28155", "28110", "인천", "중구"),
+    ("28275", "28260", "인천", "서구"),
+    ("28290", "28260", "인천", "서구"),
+    ("41192", "41190", "경기", "부천시"),
+    ("41194", "41190", "경기", "부천시"),
+    ("41196", "41190", "경기", "부천시"),
+    ("41591", "41590", "경기", "화성시"),
+    ("41593", "41590", "경기", "화성시"),
+    ("41595", "41590", "경기", "화성시"),
+    ("41597", "41590", "경기", "화성시"),
+)
+LOCAL_CURRENCY_NEW_PARENT_CODES = (
+    "11000", "12000", "26000", "28000", "31000", "47110",
+)
+
+
+def test_local_currency_reform_codes_and_legacy_codes_aggregate_together(pg_connection):
+    connection = pg_connection
+    prepare_local_currency(connection)
+    insert_local_currency(connection, "202606", "29140", 100, 1)
+    execute_clean(connection, "local_currency")
+    before = local_currency_rows(connection)
+
+    expected = {suffix: defaultdict(lambda: [0, 0]) for suffix in before}
+    for index, (new_code, old_code, sido, sigungu) in enumerate(
+        LOCAL_CURRENCY_REFORM_CODES, start=1,
+    ):
+        for code, sex, age, amount, count in (
+            (old_code, "F", "02", index * 10, index),
+            (f" {new_code} ", "M", "03", index * 100, index * 2),
+            # Identical input rows must both contribute to the sums.
+            (new_code, "M", "03", index * 100, index * 2),
+        ):
+            insert_local_currency(connection, "202607", code, amount, count, sex=sex, age=age)
+            dimensions = {
+                "": (),
+                "_sex": ("female" if sex == "F" else "male",),
+                "_age": ("20-29" if age == "02" else "30-39",),
+                "_sex_age": (
+                    "female" if sex == "F" else "male",
+                    "20-29" if age == "02" else "30-39",
+                ),
+            }
+            for suffix, values in dimensions.items():
+                # Each selected detail row also contributes to the all categories.
+                expanded = {values}
+                if suffix in {"_sex", "_age"}:
+                    expanded.add(("all",))
+                elif suffix == "_sex_age":
+                    expanded.update({("all", values[1]), (values[0], "all"), ("all", "all")})
+                for value in expanded:
+                    key = (202607, sido, sigungu, *value)
+                    expected[suffix][key][0] += amount
+                    expected[suffix][key][1] += count
+
+    for code in LOCAL_CURRENCY_NEW_PARENT_CODES:
+        insert_local_currency(connection, "202607", code, 999999999, 999999)
+    execute_clean(connection, "local_currency")
+    after = local_currency_rows(connection)
+    for suffix in before:
+        assert [row for row in after[suffix] if row[0] == 202606] == before[suffix]
+        assert sorted(row for row in after[suffix] if row[0] == 202607) == sorted(
+            (*key, *totals) for key, totals in expected[suffix].items()
+        )
+
+    execute_clean(connection, "local_currency")
+    assert local_currency_rows(connection) == after

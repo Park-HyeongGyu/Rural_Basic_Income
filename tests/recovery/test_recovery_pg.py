@@ -36,7 +36,8 @@ def source_download(source, period, value):
             city="서구", cntr="일반용", custCnt=str(value), powerUsage=str(value), bill=str(value),
             unitCost="1", cntrPwr=str(value), downloaded_at=row["downloaded_at"])
     elif source == "local_currency":
-        row = dict(crtr_ym=period, usage_rgn_cd="29140", emd_cd="29140001", emd_nm="",
+        code = "29140" if period < "202607" else "12240"
+        row = dict(crtr_ym=period, usage_rgn_cd=code, emd_cd=f"{code}001", emd_nm="",
             par_gend="F", par_ag="02", stlm_amt=str(value), stlm_nocs=str(value),
             card_use_amt=str(value), mbl_use_amt="0", mbl_user_cnt="0", downloaded_at=row["downloaded_at"])
     elif source == "living_population":
@@ -141,19 +142,20 @@ def test_failed_force_preserves_raw_payloads_and_success_metadata(recovery_engin
 
 
 @pytest.mark.parametrize("failure", ("second_table", "revision"))
-def test_failed_clean_rebuild_rolls_back_all_tables_and_revision(recovery_engine, monkeypatch, failure):
+@pytest.mark.parametrize("source", ("population", "local_currency"))
+def test_failed_clean_rebuild_rolls_back_all_tables_and_revision(recovery_engine, monkeypatch, failure, source):
     engine = recovery_engine
     connection = engine.connection
     for period in ("202606", "202607", "202608"):
-        publish(engine, period, 10, source="population")
-    clean(engine, source="population")
-    tables = (*clean_orchestrator.clean_dataset_by_name()["population"].clean_tables, "clean_dataset_revision")
+        publish(engine, period, 10, source=source)
+    clean(engine, source=source)
+    tables = (*clean_orchestrator.clean_dataset_by_name()[source].clean_tables, "clean_dataset_revision")
     before = {table: connection.rows(table) for table in tables}
-    publish(engine, "202607", 200, force=True, source="population")
+    publish(engine, "202607", 200, force=True, source=source)
     if failure == "second_table":
         execute = connection.exec_driver_sql
         def fail(statement):
-            if statement.lstrip().startswith("INSERT INTO clean.clean_population_age"):
+            if statement.lstrip().startswith(f"INSERT INTO clean.clean_{source}_age"):
                 raise RuntimeError("injected table failure")
             return execute(statement)
         monkeypatch.setattr(connection, "exec_driver_sql", fail)
@@ -164,7 +166,7 @@ def test_failed_clean_rebuild_rolls_back_all_tables_and_revision(recovery_engine
             raise RuntimeError("injected revision failure")
         monkeypatch.setattr(clean_orchestrator, "bump_clean_dataset_revision", fail)
     with pytest.raises(RuntimeError, match="injected"):
-        clean(engine, source="population", rebuild=True)
+        clean(engine, source=source, rebuild=True)
     assert {table: connection.rows(table) for table in tables} == before
 
 
@@ -279,7 +281,10 @@ def test_streaming_od_publisher_preserves_old_month_until_atomic_success(recover
         assert connection.rows("migration_od", where='"statsYm"=\'202606\'') == [r for r in before["migration_od"] if '202606' in r]
 
 
-def test_clean_revision_controls_real_redis_cache_without_deleting_previous_result(recovery_engine, monkeypatch):
+@pytest.mark.parametrize(("source", "variable"), (
+    ("household", "household"), ("local_currency", "payment_amount"),
+))
+def test_clean_revision_controls_real_redis_cache_without_deleting_previous_result(recovery_engine, monkeypatch, source, variable):
     redis_url = os.getenv("RBI_TEST_REDIS_URL")
     if not redis_url:
         pytest.skip("Set RBI_TEST_REDIS_URL for the isolated Redis cache test")
@@ -294,10 +299,10 @@ def test_clean_revision_controls_real_redis_cache_without_deleting_previous_resu
     engine = recovery_engine
     connection = engine.connection
     for period in ("202606", "202607"):
-        publish(engine, period, 10)
-    clean(engine)
+        publish(engine, period, 10, source=source)
+    clean(engine, source=source)
     payload = dict(
-        outcome=dict(table="clean.clean_household", variable="household", filters={}),
+        outcome=dict(table=f"clean.clean_{source}", variable=variable, filters={}),
         period=dict(start="202606", end="202607", normalization_base="202606"),
         treatments=[dict(region_sido="광주", region_sigungu="서구", treatment_period="202607")],
         controls=[dict(region_sido="전남", region_sigungu="고흥군")], force=False,
@@ -322,11 +327,11 @@ def test_clean_revision_controls_real_redis_cache_without_deleting_previous_resu
         store(original_key, {"previous": True})
         assert prepare().cached_result == {"previous": True}
         assert loads == []
-        publish(engine, "202607", 200, force=True)
+        publish(engine, "202607", 200, force=True, source=source)
         assert revision() == original_revision
-        assert not clean(engine).revision_changed
+        assert not clean(engine, source=source).revision_changed
         assert prepare().cache_key == original_key
-        clean(engine, rebuild=True)
+        clean(engine, rebuild=True, source=source)
         refreshed = prepare()
         assert refreshed.cache_key != original_key
         assert refreshed.data_revision != original_revision
@@ -334,7 +339,7 @@ def test_clean_revision_controls_real_redis_cache_without_deleting_previous_resu
         assert cache.read_cached_result(client, original_key) == {"previous": True}
         store(refreshed.cache_key, {"refreshed": True})
         assert prepare().cached_result == {"refreshed": True}
-        publish(engine, "202607", 300, force=True)
+        publish(engine, "202607", 300, force=True, source=source)
         bump = clean_orchestrator.bump_clean_dataset_revision
         def fail(*args, **kwargs):
             bump(*args, **kwargs)
@@ -342,7 +347,7 @@ def test_clean_revision_controls_real_redis_cache_without_deleting_previous_resu
         with monkeypatch.context() as scoped:
             scoped.setattr(clean_orchestrator, "bump_clean_dataset_revision", fail)
             with pytest.raises(RuntimeError):
-                clean(engine, rebuild=True)
+                clean(engine, rebuild=True, source=source)
         assert prepare().cache_key == refreshed.cache_key
         assert prepare().cached_result == {"refreshed": True}
         publish(engine, "202607", 10, source="electricity")

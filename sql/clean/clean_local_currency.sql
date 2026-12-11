@@ -64,32 +64,37 @@ CREATE TEMP TABLE IF NOT EXISTS clean_requested_dates (
 ) ON COMMIT PRESERVE ROWS;
 
 CREATE TEMP TABLE clean_local_currency_missing_dates ON COMMIT DROP AS
-SELECT DISTINCT raw_lc.crtr_ym::integer AS date
-FROM raw.local_currency AS raw_lc
-WHERE (
-    NOT EXISTS (SELECT 1 FROM clean_requested_dates)
-    OR raw_lc.crtr_ym::integer IN (SELECT date FROM clean_requested_dates)
+-- Check clean coverage once per distinct month, rather than once per raw row.
+WITH raw_dates AS MATERIALIZED (
+    SELECT DISTINCT raw_lc.crtr_ym::integer AS date
+    FROM raw.local_currency AS raw_lc
+    WHERE (
+        NOT EXISTS (SELECT 1 FROM clean_requested_dates)
+        OR raw_lc.crtr_ym::integer IN (SELECT date FROM clean_requested_dates)
+    )
 )
-  AND (
+SELECT raw_dates.date
+FROM raw_dates
+WHERE (
     NOT EXISTS (
         SELECT 1
         FROM clean.clean_local_currency_sex_age AS existing
-        WHERE existing.date = raw_lc.crtr_ym::integer
+        WHERE existing.date = raw_dates.date
     )
        OR NOT EXISTS (
         SELECT 1
         FROM clean.clean_local_currency_age AS existing
-        WHERE existing.date = raw_lc.crtr_ym::integer
+        WHERE existing.date = raw_dates.date
     )
        OR NOT EXISTS (
         SELECT 1
         FROM clean.clean_local_currency_sex AS existing
-        WHERE existing.date = raw_lc.crtr_ym::integer
+        WHERE existing.date = raw_dates.date
     )
        OR NOT EXISTS (
         SELECT 1
         FROM clean.clean_local_currency AS existing
-        WHERE existing.date = raw_lc.crtr_ym::integer
+        WHERE existing.date = raw_dates.date
     )
   );
 
